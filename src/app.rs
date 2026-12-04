@@ -1,0 +1,2342 @@
+//! Windowed application loop (winit) driving the selected backend.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+
+use crate::assets::{Assets, Texture};
+use crate::audio::{Category, Engine};
+use crate::gfx::renderer::Renderer;
+use crate::gfx::{BackendKind, Frame, Painter, PanoramaFaces};
+use crate::gui::background;
+use crate::gui::config::{Mode, Session};
+use crate::gui::debug::{self, FrameStats, MemoryStats};
+use crate::gui::menu::{self, Action as MenuAction, LanguageState, ScreenId, SoundState};
+use crate::gui::packscreen::{self, PackScreenState};
+use crate::gui::title::{Action, TitleScreen};
+use crate::gui::widget::{Hit, Widgets};
+use crate::gui::Ui;
+use crate::settings::{MAX_FPS_UNLIMITED, Settings, FOV_MAX, FOV_MIN};
+use crate::Options;
+
+pub fn run(
+    assets: Assets,
+    title: TitleScreen,
+    options: Options,
+    settings: Settings,
+    settings_path: PathBuf,
+    accounts: crate::accounts::Accounts,
+) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|err| err.to_string())?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new(
+        Some(assets),
+        Some(title),
+        options,
+        settings,
+        settings_path,
+        accounts,
+    );
+    event_loop.run_app(&mut app).map_err(|err| err.to_string())
+}
+
+/// Start on the boot screen: the assets are downloaded into `assets_root`
+/// before anything else is drawn. The normal title screen takes over in the
+/// same window once the download finishes.
+pub fn run_boot(
+    options: Options,
+    settings: Settings,
+    settings_path: PathBuf,
+    accounts: crate::accounts::Accounts,
+) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|err| err.to_string())?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new(None, None, options, settings, settings_path, accounts);
+    let root = app.options.assets_root.clone();
+    app.mcr.start_download(&root, false);
+    event_loop.run_app(&mut app).map_err(|err| err.to_string())
+}
+
+impl App {
+    fn new(
+        assets: Option<Assets>,
+        title: Option<TitleScreen>,
+        options: Options,
+        mut settings: Settings,
+        settings_path: PathBuf,
+        accounts: crate::accounts::Accounts,
+    ) -> Self {
+        let options_capture = options.capture.is_some();
+        if options.gui_scale > 0 {
+            settings.gui_scale = options.gui_scale;
+        }
+        // `--debug` starts with the overlay the Video Settings toggle controls,
+        // so the page shows it as on from the first frame.
+        if options.debug {
+            settings.debug = true;
+        }
+        if options.backend_explicit {
+            // Reflect the pinned backend in Video Settings without persisting it;
+            // choosing a backend there writes the setting and restarts.
+            settings.backend = options.backend.as_key().to_owned();
+        }
+
+        let mut screens: Vec<ScreenId> = options.screen.into_iter().collect();
+        // No stored account and the chooser was not skipped: ask once at
+        // startup instead of leaving the game without an identity.
+        let wants_accounts = assets.is_some() && accounts.list.is_empty() && screens.is_empty();
+        if wants_accounts {
+            screens.push(ScreenId::FirstAccount);
+        }
+        let video = VideoState::new(&settings);
+        // The disk cache is keyed by the source pixels as well as the parameters,
+        // so a resource-pack edit cannot silently reuse old blurred faces.
+        let panorama_hash = assets
+            .as_ref()
+            .map(|assets| {
+                let faces = assets.panorama_set(&settings.panorama_set);
+                background::source_hash(&faces.faces)
+            })
+            .unwrap_or(0);
+        let blur_cache_dir = options.assets_root.join("blur-cache");
+        // Drop stale blur files before the first frame: the folder grew to 1.5 GB
+        // from one 30 MB file per window size, FOV and blur level.
+        background::prune_cache(&blur_cache_dir, background::BLUR_CACHE_FILES);
+        // `--cursor` seeds the pointer so captures can show hover/focus states.
+        let cursor = (options.cursor.0 as f64, options.cursor.1 as f64);
+        // Captures must be deterministic: ignore the real pointer's position and
+        // any focus-click the window manager synthesises.
+        let cursor_locked = options_capture || options.cursor != (-1, -1);
+        Self {
+            assets,
+            options,
+            title,
+            window: None,
+            renderer: None,
+            backend: BackendKind::Auto,
+            cursor,
+            // An explicit --cursor is used for captures: keep it pinned when the
+            // window reports CursorLeft before the real pointer has entered.
+            cursor_locked,
+            cursor_icon: CursorIcon::Default,
+            last_frame: Instant::now(),
+            next_frame: Instant::now(),
+            frames: 0,
+            freeze: options_capture,
+            stats: FrameStats::new(),
+            memory: MemoryStats::new(),
+            settings,
+            settings_path,
+            screens,
+            missing_screen: String::new(),
+            language: LanguageState::default(),
+            sound_screen: SoundState::default(),
+            video,
+            menu_focus: None,
+            // Slider captured by the left mouse button for the current drag.
+            drag_slider: None,
+            shift: false,
+            mouse_down: false,
+            bench_samples: Vec::new(),
+            bench_start: Instant::now(),
+            polled_draw: false,
+            trim_at: None,
+            panorama: RefCell::new(None),
+            blurred: None,
+            blurred_key: None,
+            blurred_rx: None,
+            blurred_job: None,
+            precompute_started: false,
+            last_resize: Instant::now(),
+            panorama_hash,
+            blur_cache_dir,
+            blur_cache: HashMap::new(),
+            blur_checked: HashSet::new(),
+            frame: None,
+            pack_screen: PackScreenState::default(),
+            accounts,
+            mcr: {
+                let mut mcr = crate::gui::config::State::default();
+                mcr.mode = if wants_accounts {
+                    Mode::Choose
+                } else {
+                    Mode::List
+                };
+                mcr
+            },
+            boot_error: None,
+            sound: None,
+        }
+    }
+
+    fn assets(&self) -> &Assets {
+        self.assets
+            .as_ref()
+            .expect(ASSETS_LOADED)
+    }
+
+    fn assets_mut(&mut self) -> &mut Assets {
+        self.assets
+            .as_mut()
+            .expect(ASSETS_LOADED)
+    }
+
+    fn title(&self) -> &TitleScreen {
+        self.title.as_ref().expect("the title screen is loaded")
+    }
+
+    fn title_mut(&mut self) -> &mut TitleScreen {
+        self.title.as_mut().expect("the title screen is loaded")
+    }
+}
+
+const ASSETS_LOADED: &str = "the asset set is loaded before any game screen draws";
+
+struct App {
+    /// `None` during the first-launch download, until the tree is complete.
+    assets: Option<Assets>,
+    options: Options,
+    title: Option<TitleScreen>,
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    /// Backend the renderer is actually running. A switch replaces the
+    /// renderer in this process, so the window, the assets and anything the
+    /// process holds (connections included) stay alive.
+    backend: BackendKind,
+    cursor: (f64, f64),
+    cursor_locked: bool,
+    /// Last cursor installed on the window; avoids redundant platform calls.
+    cursor_icon: CursorIcon,
+    last_frame: Instant,
+    /// Fixed-rate deadline for the next frame. Unlike deriving it from the
+    /// previous frame's actual start, late wakes catch up instead of lowering
+    /// the sustained rate forever.
+    next_frame: Instant,
+    frames: u32,
+    freeze: bool,
+    stats: FrameStats,
+    /// Resident memory for the `--debug` chart, sampled once per second.
+    memory: MemoryStats,
+    settings: Settings,
+    settings_path: PathBuf,
+    screens: Vec<ScreenId>,
+    /// Title of the current `ScreenId::Missing` page.
+    missing_screen: String,
+    language: LanguageState,
+    /// Scroll of the Music & Sounds list; reset each time the page opens.
+    sound_screen: SoundState,
+    mouse_down: bool,
+    bench_samples: Vec<f32>,
+    bench_start: Instant,
+    /// Hover-style highlight for the widget clicked last in a menu. Tab and
+    /// Enter operate on this widget; a single `Option` guarantees that only
+    /// one last-used control is highlighted.
+    menu_focus: Option<u32>,
+    /// Slider captured by the left mouse button. Once set, movement updates it
+    /// even when the pointer is outside the slider's rectangle.
+    drag_slider: Option<u32>,
+    /// Shift state for Shift+Tab traversal.
+    shift: bool,
+    /// Staged Video Settings: nothing is written until Apply/Done.
+    video: VideoState,
+    /// When to hand freed heap back to the OS (a moment after a pack change,
+    /// once the dropped textures have actually been freed).
+    trim_at: Option<Instant>,
+    /// Panorama set the renderer is drawing from, together with its name. The
+    /// frames the draw path uses, so it never locks the asset cache.
+    panorama: RefCell<Option<(String, u64, Arc<PanoramaFaces>)>>,
+    /// Full-resolution blurred cubemap used behind menu screens. It is
+    /// generated once per blur/FOV/size and then rotated by the GPU.
+    blurred: Option<Arc<PanoramaFaces>>,
+    /// Parameters the current blurred cubemap was generated for.
+    blurred_key: Option<BlurKey>,
+    /// A cubemap blur running on a worker thread. Rendering never waits for
+    /// it: the matching cached cubemap is drawn, otherwise the sharp panorama.
+    blurred_rx: Option<std::sync::mpsc::Receiver<(BlurKey, Arc<PanoramaFaces>)>>,
+    blurred_job: Option<BlurKey>,
+    /// Start the title-screen warm-up only once the real window size is known.
+    precompute_started: bool,
+    /// True when the frame loop draws from `about_to_wait`, so the redraw
+    /// event for the same frame must not draw (and swap) a second time.
+    polled_draw: bool,
+
+    /// Do not start expensive blur work while the window manager is still
+    /// settling the initial size or a resize is in progress.
+    last_resize: Instant,
+    /// Fingerprint of the source panorama pixels, part of every cache key.
+    panorama_hash: u64,
+    /// Completed results for every blur/FOV/window-size combination used in
+    /// this session, so reopening a screen does not recompute it.
+    blur_cache: HashMap<BlurKey, Arc<PanoramaFaces>>,
+    /// Keys whose disk cache entry has already been probed.
+    blur_checked: HashSet<BlurKey>,
+    /// Persistent cache directory, beside `options.txt`.
+    blur_cache_dir: PathBuf,
+    /// Draw list of the previous frame, taken out while drawing and put back
+    /// at the end so its quad buffers can be reused.
+    frame: Option<Frame>,
+    /// Scroll offsets of the resource pack lists.
+    pack_screen: PackScreenState,
+    /// Stored Microsoft accounts (encrypted on disk).
+    accounts: crate::accounts::Accounts,
+    /// State of the MCRender settings page: tab, sign-in, asset download.
+    mcr: crate::gui::config::State,
+    /// Why the boot download or `Assets::load` failed; shown on the boot
+    /// screen with a retry hint.
+    boot_error: Option<String>,
+    /// The sound engine, once a window and an asset tree exist. Screenshot
+    /// and capture runs keep it `None`, so they decode and play nothing.
+    sound: Option<Engine>,
+}
+
+type BlurKey = (u32, u32, i32, i32, u64);
+
+struct VideoState {
+    tab: usize,
+    pending: Settings,
+}
+
+impl VideoState {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            tab: 0,
+            pending: settings.clone(),
+        }
+    }
+}
+
+impl App {
+    fn ui(&self) -> Ui {
+        let size = self
+            .window
+            .as_ref()
+            .map(|w| w.inner_size())
+            .unwrap_or(PhysicalSize::new(self.options.width, self.options.height));
+        Ui::new(
+            size.width.max(1),
+            size.height.max(1),
+            self.settings.gui_scale,
+        )
+    }
+
+    fn mouse_gui(&self, ui: Ui) -> (i32, i32) {
+        (
+            (self.cursor.0 / ui.scale as f64).floor() as i32,
+            (self.cursor.1 / ui.scale as f64).floor() as i32,
+        )
+    }
+
+    /// Widgets of a menu screen, including the staged Video Settings so cursor
+    /// and hit testing agree with what is currently drawn.
+    fn screen_widgets(&self, ui: Ui, screen: ScreenId) -> Widgets {
+        match screen {
+            ScreenId::Options => menu::options_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.settings),
+            ScreenId::Sound => menu::sound_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.settings,
+                &self.sound_screen,
+            ),
+            ScreenId::Video => {
+                menu::video_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.video.pending, self.video.tab)
+            }
+            ScreenId::Accessibility => {
+                menu::accessibility_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.settings)
+            }
+            ScreenId::Language => menu::language_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui),
+            ScreenId::ResourcePack => packscreen::pack_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui),
+            ScreenId::McRender => crate::gui::config::widgets(
+                ui,
+                &self.accounts,
+                &self.mcr,
+                crate::assets::download::installed(&self.options.assets_root),
+            ),
+            ScreenId::FirstAccount => crate::gui::config::first_run_widgets(ui, &self.mcr),
+            ScreenId::Missing => menu::missing_widgets(ui),
+        }
+    }
+
+    fn set_cursor_icon(&mut self, icon: CursorIcon) {
+        if self.cursor_icon == icon {
+            return;
+        }
+        self.cursor_icon = icon;
+        if let Some(window) = &self.window {
+            window.set_cursor(icon);
+        }
+    }
+
+    /// Choose the native cursor for whatever is under the pointer. Sliders get
+    /// a horizontal resize cursor; every clickable control and language row
+    /// gets the pointer hand.
+    fn cursor_for_pointer(&self, ui: Ui) -> CursorIcon {
+        // The boot screen has no clickable widgets.
+        if self.assets.is_none() {
+            return CursorIcon::Default;
+        }
+        if self.drag_slider.is_some() && self.mouse_down {
+            return CursorIcon::EwResize;
+        }
+        let mouse = self.mouse_gui(ui);
+        let Some(screen) = self.screens.last().copied() else {
+            return if self.title().hovered(self.assets.as_ref().expect(ASSETS_LOADED), ui, mouse) {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+        };
+        match self.screen_widgets(ui, screen).hit(mouse) {
+            Some(Hit::Slider(..)) => CursorIcon::EwResize,
+            Some(Hit::Click(..)) => CursorIcon::Pointer,
+            None if screen == ScreenId::Language
+                && menu::language_row_at(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.language, mouse).is_some() =>
+            {
+                CursorIcon::Pointer
+            }
+            None if screen == ScreenId::ResourcePack
+                && packscreen::row_under_pointer(
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    &self.pack_screen,
+                    mouse,
+                )
+                .is_some() =>
+            {
+                CursorIcon::Pointer
+            }
+            None
+                if screen == ScreenId::McRender
+                    && crate::gui::config::row_under_pointer(
+                        ui,
+                        &self.accounts,
+                        &self.mcr,
+                        mouse,
+                    ) =>
+            {
+                CursorIcon::Pointer
+            }
+            None => CursorIcon::Default,
+        }
+    }
+
+    fn update_cursor(&mut self) {
+        let ui = self.ui();
+        let icon = self.cursor_for_pointer(ui);
+        self.set_cursor_icon(icon);
+    }
+
+    /// Whether a press at `mouse` lands on a button-like control: one of the
+    /// screen's buttons, tabs or cycles, a language/pack/account row, or a
+    /// title-screen element. Sliders return false, matching vanilla's
+    /// `AbstractSliderButton`, which does not play `ui.button.click`.
+    fn click_target(&self, ui: Ui, mouse: (i32, i32)) -> bool {
+        let Some(assets) = self.assets.as_ref() else {
+            return false;
+        };
+        let Some(screen) = self.screens.last().copied() else {
+            return self.title().hovered(assets, ui, mouse);
+        };
+        if matches!(
+            self.screen_widgets(ui, screen).hit(mouse),
+            Some(Hit::Click(_))
+        ) {
+            return true;
+        }
+        match screen {
+            ScreenId::Language => {
+                menu::language_row_at(assets, ui, &self.language, mouse).is_some()
+            }
+            ScreenId::ResourcePack => {
+                packscreen::row_under_pointer(assets, ui, &self.pack_screen, mouse).is_some()
+            }
+            ScreenId::McRender => {
+                crate::gui::config::row_under_pointer(ui, &self.accounts, &self.mcr, mouse)
+            }
+            _ => false,
+        }
+    }
+
+    /// Play vanilla's `ui.button.click` at the 0.25 volume
+    /// `SimpleSoundInstance.forUI` uses. Escape, tab traversal and empty
+    /// clicks do not play it.
+    fn play_click(&self) {
+        let (Some(assets), Some(sound)) = (self.assets.as_ref(), self.sound.as_ref()) else {
+            return;
+        };
+        sound.play(assets, "ui.button.click", Category::Master, 0.25, 1.0);
+    }
+
+    /// Follow the mixer's finish events and keep menu music playing. Every
+    /// screen this renderer has is a menu, so `music.menu` starts with the
+    /// title screen and carries on through Options and the other pages, as it
+    /// does in vanilla.
+    fn update_sound(&mut self) {
+        let menu = self.assets.is_some();
+        let (Some(assets), Some(sound)) = (self.assets.as_ref(), self.sound.as_mut()) else {
+            return;
+        };
+        sound.update(assets, menu);
+    }
+
+    fn save_settings(&self) {
+        if let Err(err) = self.settings.save(&self.settings_path) {
+            eprintln!("[settings] {err}");
+        }
+    }
+
+    /// The slider under the pointer, if any. Used to capture a drag so fast
+    /// mouse movement that leaves the groove still updates the value.
+    fn slider_hit(&self, ui: Ui, mouse: (i32, i32)) -> Option<u32> {
+        let screen = self.screens.last().copied()?;
+        let widgets = self.screen_widgets(ui, screen);
+        match widgets.hit(mouse) {
+            Some(Hit::Slider(id, _)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Widget ids of the current screen in Tab order.
+    fn focus_ids(&self, ui: Ui) -> Vec<u32> {
+        match self.screens.last().copied() {
+            Some(screen) => self.screen_widgets(ui, screen).ids(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Tab / Shift+Tab. With no last-used widget, Tab starts at the first one
+    /// and Shift+Tab at the last, matching vanilla traversal.
+    fn cycle_menu_focus(&mut self, ui: Ui, forward: bool) {
+        let ids = self.focus_ids(ui);
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .menu_focus
+            .and_then(|id| ids.iter().position(|entry| *entry == id));
+        let next = match current {
+            Some(index) if forward => (index + 1) % ids.len(),
+            Some(index) => (index + ids.len() - 1) % ids.len(),
+            None if forward => 0,
+            None => ids.len() - 1,
+        };
+        self.menu_focus = Some(ids[next]);
+    }
+
+    /// Enter / Space on the last-used widget. Sliders only take focus here;
+    /// buttons, cycles and tabs behave exactly like a click on their centre.
+    fn activate(&mut self, event_loop: &ActiveEventLoop) {
+        if self.screens.is_empty() {
+            self.play_click();
+            if let Some(action) = self.title_mut().activate_focus() {
+                self.apply_title_action(action, event_loop);
+            }
+            return;
+        }
+        let ui = self.ui();
+        let Some(screen) = self.screens.last().copied() else {
+            return;
+        };
+        let widgets = self.screen_widgets(ui, screen);
+        let id = self
+            .menu_focus
+            .or_else(|| widgets.ids().first().copied());
+        let Some(id) = id else {
+            return;
+        };
+        self.menu_focus = Some(id);
+        if widgets.is_slider(id) {
+            return;
+        }
+        self.play_click();
+        let Some(mouse) = widgets.center(id) else {
+            return;
+        };
+        let action = match screen {
+            ScreenId::Options => menu::click_options(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.settings,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Video => menu::click_video(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.video.pending,
+                self.video.tab,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Accessibility => menu::click_accessibility(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.settings,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Sound => menu::click_sound(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.settings,
+                mouse,
+                &mut self.menu_focus,
+                &self.sound_screen,
+            ),
+            ScreenId::Language => menu::click_language(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.language,
+                &mut self.menu_focus,
+            ),
+            ScreenId::ResourcePack => packscreen::click_packs(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.pack_screen,
+                &mut self.menu_focus,
+            ),
+            ScreenId::McRender => crate::gui::config::click(
+                ui,
+                mouse,
+                &self.accounts,
+                &self.mcr,
+                crate::assets::download::installed(&self.options.assets_root),
+                &mut self.menu_focus,
+            ),
+            ScreenId::FirstAccount => {
+                crate::gui::config::click_first_run(ui, mouse, &self.mcr, &mut self.menu_focus)
+            }
+            ScreenId::Missing => menu::click_missing(ui, mouse, &mut self.menu_focus),
+        };
+        self.apply(action, event_loop);
+    }
+
+    /// Left/right on the last-selected widget when it is a slider. The action
+    /// uses the same per-control steps as the labels, and Options/Accessibility
+    /// write immediately just like their mouse controls.
+    fn adjust_focused_slider(&mut self, direction: i32, event_loop: &ActiveEventLoop) {
+        let ui = self.ui();
+        let Some(screen) = self.screens.last().copied() else {
+            return;
+        };
+        let Some(id) = self.menu_focus else {
+            return;
+        };
+        if !self.screen_widgets(ui, screen).is_slider(id) {
+            return;
+        }
+        let action = match screen {
+            ScreenId::Video => menu::adjust_slider(
+                &self.video.pending,
+                screen,
+                id,
+                direction,
+                self.video.tab,
+            ),
+            _ => menu::adjust_slider(&self.settings, screen, id, direction, self.video.tab),
+        };
+        if action == MenuAction::None {
+            return;
+        }
+        self.apply(action, event_loop);
+        if matches!(
+            screen,
+            ScreenId::Options | ScreenId::Accessibility | ScreenId::Sound
+        ) {
+            self.save_settings();
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn apply_title_action(&mut self, action: Action, event_loop: &ActiveEventLoop) {
+        let action = match action {
+            Action::Options => MenuAction::Push(ScreenId::Options),
+            Action::Language => MenuAction::Push(ScreenId::Language),
+            Action::Accessibility => MenuAction::Push(ScreenId::Accessibility),
+            Action::Quit => MenuAction::Quit,
+            Action::Singleplayer => MenuAction::MissingScreen("menu.singleplayer"),
+            Action::Multiplayer => MenuAction::MissingScreen("menu.multiplayer"),
+            Action::Realms => MenuAction::MissingScreen("menu.online"),
+            Action::Credits => MenuAction::MissingScreen("options.credits_and_attribution"),
+        };
+        self.apply(action, event_loop);
+    }
+
+    fn render_screen(
+        &mut self,
+        frame: &mut Frame,
+        ui: Ui,
+        mouse: (i32, i32),
+        fov_degrees: f32,
+        background: Option<&Arc<PanoramaFaces>>,
+    ) {
+        let panorama = self.title().panorama();
+        let focus = self.menu_focus;
+        match self.screens.last().copied() {
+            None => self
+                .title
+                .as_mut()
+                .expect("the title screen is loaded")
+                .render(
+                    frame,
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    mouse,
+                    fov_degrees,
+                ),
+            Some(ScreenId::Options) => menu::render_options(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.settings,
+                panorama,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Sound) => menu::render_sound(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.settings,
+                panorama,
+                background,
+                &self.sound_screen,
+                focus,
+            ),
+            Some(ScreenId::Video) => menu::render_video(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.video.pending,
+                self.video.tab,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Accessibility) => menu::render_accessibility(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.settings,
+                panorama,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Language) => menu::render_language(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.settings,
+                &self.language,
+                panorama,
+                background,
+                focus,
+            ),
+            Some(ScreenId::ResourcePack) => packscreen::render_packs(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur,
+                background,
+                &self.pack_screen,
+                focus,
+            ),
+            Some(ScreenId::McRender) => crate::gui::config::render(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.accounts,
+                &self.mcr,
+                crate::assets::download::installed(&self.options.assets_root),
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur,
+                background,
+                focus,
+            ),
+            Some(ScreenId::FirstAccount) => crate::gui::config::render_first_run(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.mcr,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Missing) => menu::render_missing(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.missing_screen,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur,
+                background,
+                focus,
+            ),
+        }
+    }
+
+    /// Start blurring the cubemap for the current settings. Called once the
+    /// first real frame has a window size, so the default 854x480 request is
+    /// not blurred and cached when the window manager opens a different size.
+    fn precompute_blurred(&mut self, size: PhysicalSize<u32>) {
+        let name = self.settings.panorama_set.clone();
+        let faces = self.panorama_for(&name);
+        self.update_background(size, self.settings.fov as f32, self.settings.menu_blur, &faces);
+    }
+
+    /// Decoded faces for a panorama set, kept between frames: the draw path
+    /// runs every frame and must not lock the asset map or clone a name.
+    fn panorama_for(&self, name: &str) -> Arc<PanoramaFaces> {
+        let generation = self.assets().generation;
+        if let Some((cached, cached_generation, faces)) = self.panorama.borrow().as_ref() {
+            if cached == name && *cached_generation == generation {
+                return Arc::clone(faces);
+            }
+        }
+        let faces = self.assets().panorama_set(name);
+        *self.panorama.borrow_mut() = Some((name.to_owned(), generation, Arc::clone(&faces)));
+        faces
+    }
+
+    /// Keep the full-resolution blur chain ready. The expensive work runs once
+    /// per blur/FOV/size change on a worker thread; the GPU rotates the baked
+    /// levels every frame at no extra CPU cost.
+    fn update_background(
+        &mut self,
+        size: PhysicalSize<u32>,
+        fov_degrees: f32,
+        blur: i32,
+        faces: &Arc<PanoramaFaces>,
+    ) {
+        // At 0-2% the menus draw the sharp panorama directly. Drop the
+        // finished texture as well; keeping a 30 MB blur chain alive for a blur
+        // that is no longer selected only wastes memory.
+        if blur <= 2 {
+            self.blurred_rx = None;
+            self.blurred_job = None;
+            self.blurred = None;
+            self.blurred_key = None;
+            return;
+        }
+        self.poll_background();
+        let key = (
+            size.width.max(1),
+            size.height.max(1),
+            fov_degrees.round() as i32,
+            blur,
+            self.panorama_hash,
+        );
+        if self.blurred_key != Some(key) {
+            // Never keep the previous blur on screen under the new key. Draw
+            // that cached result if it exists, otherwise go sharp until the
+            // matching one is ready.
+            if let Some(cached) = self.blur_cache.get(&key).cloned() {
+                self.blurred = Some(cached);
+                self.blurred_key = Some(key);
+            } else {
+                self.blurred = None;
+                self.blurred_key = None;
+            }
+        }
+        if self.blurred_key == Some(key) || self.blurred_job == Some(key) {
+            return;
+        }
+        let face_width = faces.faces[0].width;
+        let cache_path = background::cache_path(&self.blur_cache_dir, key);
+        if self.blur_checked.insert(key) {
+            if let Some(levels) = background::load_cache(&cache_path, face_width) {
+                let arcs = Arc::new(PanoramaFaces {
+                    faces: levels.centre.map(Arc::new),
+                    half_blur: Some(levels.edge.map(Arc::new)),
+                });
+                self.blur_cache.insert(key, arcs.clone());
+                self.trim_blur_cache(key);
+                self.blurred = Some(arcs);
+                self.blurred_key = Some(key);
+                return;
+            }
+        }
+        // Wait for the window manager to settle before launching a blur. The
+        // initial inner size can change during the first few frames; starting
+        // a 30 MB result for the provisional size only wastes CPU and cache.
+        if self.last_resize.elapsed() < Duration::from_millis(150) {
+            return;
+        }
+        // Only one worker at a time, to avoid starving the renderer. A job for
+        // another key is allowed to finish; its result is cached by key.
+        if self.blurred_job.is_some() {
+            return;
+        }
+        // Release the previous chain before the worker allocates the next one:
+        // two 30 MB chains plus the 32 MB equirect would triple the peak.
+        self.trim_blur_cache(key);
+        let faces = faces.faces.clone();
+        let sigma = background::sigma_texels(blur, fov_degrees, key.0, key.1, face_width);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let levels = background::blurred_cubemap(&faces, sigma);
+            let arcs: [Arc<Texture>; 6] = levels.centre.map(Arc::new);
+            let edge: [Arc<Texture>; 6] = levels.edge.map(Arc::new);
+            let result = Arc::new(PanoramaFaces {
+                faces: arcs,
+                half_blur: Some(edge),
+            });
+            // Publish the result before writing it to disk; the cache write
+            // should not delay the frame that swaps in the new background.
+            let _ = tx.send((key, result.clone()));
+            let half = result.half_blur.as_ref().expect("blur chain has two levels");
+            if background::save_cache(&cache_path, &result.faces, half).is_ok() {
+                if let Some(dir) = cache_path.parent() {
+                    background::prune_cache(dir, background::BLUR_CACHE_FILES);
+                }
+            }
+        });
+        self.blurred_rx = Some(rx);
+        self.blurred_job = Some(key);
+    }
+
+    /// Keep a few completed variants for fast window-size/blur switching
+    /// without letting a resize spree retain every 30 MB blur chain forever.
+    fn trim_blur_cache(&mut self, keep: BlurKey) {
+        // Each entry is a full-resolution blur chain (two cubemaps per entry,
+        // ~30 MB of pixels), so keep only the current one. Any other variant
+        // is a disk-cache read away (a few milliseconds, off the frame path).
+        const LIMIT: usize = 1;
+        while self.blur_cache.len() > LIMIT {
+            let current = self.blurred_key;
+            let running = self.blurred_job;
+            let victim = self
+                .blur_cache
+                .keys()
+                .copied()
+                .find(|key| *key != keep && Some(*key) != current && Some(*key) != running);
+            match victim {
+                Some(key) => {
+                    self.blur_cache.remove(&key);
+                    // Let a later request probe the disk cache again instead
+                    // of treating the evicted result as permanently missing.
+                    self.blur_checked.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Take a finished blurred cubemap from the worker, if there is one.
+    fn poll_background(&mut self) {
+        let Some(rx) = self.blurred_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((key, blurred)) => {
+                self.blur_cache.insert(key, blurred.clone());
+                self.trim_blur_cache(key);
+                if self.blurred_key != Some(key) {
+                    self.blurred = Some(blurred);
+                    self.blurred_key = Some(key);
+                }
+                self.blurred_job = None;
+                // The worker built the chain through a full 32 MB equirect
+                // intermediate; hand those pages back instead of keeping the
+                // process at its build-time high-water mark.
+                trim_heap();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.blurred_rx = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.blurred_job = None;
+            }
+        }
+    }
+
+    fn draw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        // Finish a running account refresh or asset download. Installing the
+        // first asset tree also swaps the boot screen for the title screen.
+        self.pump();
+        if self.assets.is_none() {
+            let ui = Ui::new(size.width, size.height, self.settings.gui_scale);
+            let mut frame = self
+                .frame
+                .take()
+                .unwrap_or_else(|| Frame::new(size.width, size.height, ui.scale));
+            frame.reset(size.width, size.height, ui.scale);
+            let progress = self
+                .mcr
+                .download
+                .as_ref()
+                .map(|state| state.progress.clone())
+                .unwrap_or_else(|| {
+                    let mut progress = crate::assets::download::Progress::default();
+                    progress.failed = self.boot_error.clone();
+                    progress
+                });
+            crate::gui::loading::render(&mut frame, ui, &progress);
+            self.present(frame, event_loop);
+            return;
+        }
+        // Chain the next menu track and follow the mixer's finish events; a
+        // menu never waits for audio, the next frame just asks again.
+        self.update_sound();
+        if !self.precompute_started && self.last_resize.elapsed() >= Duration::from_millis(150) {
+            self.precompute_started = true;
+            self.precompute_blurred(size);
+        }
+
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_frame)
+            .as_secs_f64()
+            .min(0.1);
+        self.last_frame = now;
+        if self.settings.debug {
+            self.stats.push(dt as f32);
+            self.memory.sample();
+        }
+        if self.options.bench > 0.0 {
+            self.bench_samples.push(dt as f32);
+        }
+        // The Video page previews its staged panorama set and speed before
+        // Apply; FOV and blur live on Options/Accessibility and are
+        // committed immediately.
+        let video_open = self.screens.last().copied() == Some(ScreenId::Video);
+        let speed = if video_open {
+            self.video.pending.panorama_speed
+        } else {
+            self.settings.panorama_speed
+        };
+        let set_name = if video_open {
+            self.video.pending.panorama_set.as_str()
+        } else {
+            self.settings.panorama_set.as_str()
+        };
+        let panorama = self.panorama_for(set_name);
+        // Keep the title/menu panorama on the previewed set, not just the
+        // committed one, so the Panorama tab previews its choice live (also
+        // when 0% blur draws the sharp panorama directly). A changed set also
+        // needs a new source hash, or the blur cache could return faces from
+        // the previous panorama set under the same key.
+        if !Arc::ptr_eq(&self.title().panorama().faces, &panorama) {
+            self.panorama_hash = background::source_hash(&panorama.faces);
+            self.title_mut().set_faces(panorama.clone());
+            self.blurred = None;
+            self.blurred_key = None;
+            self.blurred_rx = None;
+            self.blurred_job = None;
+            self.blur_cache.clear();
+            self.blur_checked.clear();
+        }
+        self.title_mut()
+            .set_speed(speed * crate::gui::panorama::YAW_SPEED);
+        if !self.freeze {
+            self.title_mut().update(dt);
+        }
+
+        let ui = Ui::new(size.width, size.height, self.settings.gui_scale);
+        let mouse = self.mouse_gui(ui);
+        if !self.screens.is_empty() {
+            self.update_background(
+                size,
+                self.settings.fov as f32,
+                self.settings.menu_blur,
+                &panorama,
+            );
+        }
+
+        // Only hand the renderer a blurred cubemap whose key matches the
+        // current blur/FOV/window/source; otherwise use the sharp panorama.
+        let blur = self.settings.menu_blur;
+        let background_key = (
+            size.width.max(1),
+            size.height.max(1),
+            self.settings.fov,
+            blur,
+            self.panorama_hash,
+        );
+        let background = if blur > 2 && self.blurred_key == Some(background_key) {
+            self.blurred.clone()
+        } else {
+            None
+        };
+        // Reuse the previous frame's draw list and quad buffers; a menu frame
+        // flushes a batch at every clip change, and recycling those vectors
+        // keeps the steady-state loop allocation-free.
+        let mut frame = self
+            .frame
+            .take()
+            .unwrap_or_else(|| Frame::new(size.width, size.height, ui.scale));
+        frame.reset(size.width, size.height, ui.scale);
+        self.render_screen(
+            &mut frame,
+            ui,
+            mouse,
+            self.settings.fov as f32,
+            background.as_ref(),
+        );
+        if self.settings.debug {
+            let mut painter = Painter::new(&mut frame);
+            debug::draw(
+                &mut painter,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                &self.stats,
+                &self.memory,
+                ui.width,
+            );
+        }
+
+        self.present(frame, event_loop);
+    }
+
+    /// Submit a finished draw list, run the capture/bench exit conditions and
+    /// recycle the frame. Shared by the boot screen and the game screens.
+    fn present(&mut self, frame: Frame, event_loop: &ActiveEventLoop) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        // Only the 60th frame is read back; doing it every frame stalls the
+        // GPU pipeline and was the main cause of low OpenGL frame rates.
+        if self.options.capture.is_some() && self.frames + 1 == 60 {
+            renderer.begin_capture();
+        }
+        if let Err(err) = renderer.render(&frame) {
+            eprintln!("[render] {err}");
+        }
+
+        self.frames += 1;
+        if self.options.bench > 0.0
+            && self.bench_start.elapsed().as_secs_f64() >= self.options.bench
+        {
+            print_bench(&self.bench_samples);
+            event_loop.exit();
+        }
+        if self.frames == 60 {
+            if let Some(path) = self.options.capture.clone() {
+                match renderer.take_capture() {
+                    Some(pixels) => match crate::canvas::save_pixels_png(
+                        &path,
+                        frame.width,
+                        frame.height,
+                        &pixels,
+                    ) {
+                        Ok(()) => println!("captured {}", path.display()),
+                        Err(err) => eprintln!("capture failed: {err}"),
+                    },
+                    None => eprintln!("this backend cannot capture window frames"),
+                }
+                event_loop.exit();
+            }
+        }
+        self.frame = Some(frame);
+    }
+
+    /// Drain the sign-in / refresh and asset-download workers.
+    fn pump(&mut self) {
+        let root = self.options.assets_root.clone();
+        let signed_in = self.mcr.poll_auth(&root, &mut self.accounts);
+        if signed_in && self.screens.last().copied() == Some(ScreenId::FirstAccount) {
+            // Signed in from the first-launch chooser: the menu is next.
+            self.screens.pop();
+            self.menu_focus = None;
+        }
+        let Some(finished) = self.mcr.poll_download() else {
+            return;
+        };
+        if finished.finished {
+            if self.assets.is_none() {
+                self.install_assets();
+            } else {
+                self.replace_assets();
+            }
+        } else if self.assets.is_none() {
+            self.boot_error = finished.failed;
+        } else {
+            self.mcr.last_error = finished.failed;
+        }
+    }
+
+    /// Load the asset tree that the boot downloader just completed.
+    fn install_assets(&mut self) {
+        match crate::load_game(
+            &self.options.assets_root,
+            &mut self.settings,
+            self.options.splash,
+            self.options.time,
+        ) {
+            Ok((assets, title)) => {
+                self.boot_error = None;
+                self.apply_assets(assets, title);
+                // The downloads are in but nothing identifies the player yet:
+                // offer offline mode or a Microsoft sign-in before the menu.
+                if self.accounts.list.is_empty() {
+                    self.mcr.mode = Mode::Choose;
+                    self.menu_focus = None;
+                    self.screens.push(ScreenId::FirstAccount);
+                }
+            }
+            Err(err) => {
+                eprintln!("[assets] {err}");
+                self.boot_error = Some(err);
+            }
+        }
+    }
+
+    /// Reload everything after a re-download, keeping the current window and
+    /// renderer.
+    fn replace_assets(&mut self) {
+        match crate::load_game(
+            &self.options.assets_root,
+            &mut self.settings,
+            self.options.splash,
+            self.options.time,
+        ) {
+            Ok((assets, title)) => {
+                self.mcr.last_error = None;
+                self.apply_assets(assets, title);
+            }
+            Err(err) => {
+                eprintln!("[assets] {err}");
+                self.mcr.last_error = Some(err);
+            }
+        }
+    }
+
+    /// Swap in a freshly loaded asset set. Every decoded texture, panorama and
+    /// blur chain belonged to the old tree, so all of them are dropped and the
+    /// GPU copies purged.
+    fn apply_assets(&mut self, assets: Assets, title: TitleScreen) {
+        self.panorama_hash = {
+            let faces = assets.panorama_set(&self.settings.panorama_set);
+            background::source_hash(&faces.faces)
+        };
+        self.panorama.replace(None);
+        self.blurred = None;
+        self.blurred_key = None;
+        self.blurred_rx = None;
+        self.blurred_job = None;
+        self.blur_cache.clear();
+        self.blur_checked.clear();
+        self.precompute_started = false;
+        self.assets = Some(assets);
+        self.title = Some(title);
+        self.release_gpu_textures();
+        self.next_frame = Instant::now();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn save_accounts(&self) {
+        if let Err(err) = self.accounts.save(&self.options.assets_root) {
+            eprintln!("[accounts] {err}");
+        }
+    }
+
+    fn retry_boot(&mut self) {
+        self.boot_error = None;
+        let root = self.options.assets_root.clone();
+        // Force a repair: a missing or half-written file is why the previous
+        // attempt failed, and those files would otherwise be skipped.
+        self.mcr.start_download(&root, true);
+    }
+
+    fn click(&mut self, event_loop: &ActiveEventLoop) {
+        let ui = self.ui();
+        let mouse = self.mouse_gui(ui);
+        let screen = self.screens.last().copied();
+        // Vanilla's `PressableWidget.playDownSound`: a press on a button, tab,
+        // cycle or list row plays `ui.button.click`; a press on a slider is
+        // silent (`AbstractSliderButton` does not override it).
+        if self.click_target(ui, mouse) {
+            self.play_click();
+        }
+        let slider = self.slider_hit(ui, mouse);
+        let action = match screen {
+            Some(ScreenId::Options) => {
+                menu::click_options(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.settings, mouse, &mut self.menu_focus)
+            }
+            Some(ScreenId::Video) => menu::click_video(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.video.pending,
+                self.video.tab,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::Language) => menu::click_language(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.language,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::ResourcePack) => packscreen::click_packs(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.pack_screen,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::McRender) => crate::gui::config::click(
+                ui,
+                mouse,
+                &self.accounts,
+                &self.mcr,
+                crate::assets::download::installed(&self.options.assets_root),
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::FirstAccount) => {
+                crate::gui::config::click_first_run(ui, mouse, &self.mcr, &mut self.menu_focus)
+            }
+            Some(ScreenId::Missing) => {
+                menu::click_missing(ui, mouse, &mut self.menu_focus)
+            }
+            Some(ScreenId::Sound) => menu::click_sound(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.settings,
+                mouse,
+                &mut self.menu_focus,
+                &self.sound_screen,
+            ),
+            Some(ScreenId::Accessibility) => menu::click_accessibility(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.settings,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            None => {
+                let action = {
+                    let title = self.title.as_mut().expect("the title screen is loaded");
+                    title.hit(self.assets.as_ref().expect(ASSETS_LOADED), ui, mouse)
+                };
+                if let Some(action) = action {
+                    self.apply_title_action(action, event_loop);
+                }
+                return;
+            }
+        };
+        self.apply(action, event_loop);
+        // Only capture a drag when the press itself landed on a slider; an
+        // empty click must not turn a previously focused slider into one.
+        if screen.is_some() && self.screens.last().copied() == screen {
+            self.drag_slider = slider;
+        }
+    }
+
+    fn drag(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.mouse_down {
+            return;
+        }
+        let Some(screen) = self.screens.last().copied() else {
+            return;
+        };
+        let Some(id) = self.drag_slider else {
+            return;
+        };
+        let ui = self.ui();
+        let mouse = self.mouse_gui(ui);
+        let settings = match screen {
+            ScreenId::Video => &self.video.pending,
+            _ => &self.settings,
+        };
+        let action = menu::drag_slider(
+            self.assets.as_ref().expect(ASSETS_LOADED),
+            ui,
+            settings,
+            screen,
+            id,
+            mouse.0,
+            self.video.tab,
+            &self.sound_screen,
+        );
+        if action != MenuAction::None {
+            self.apply(action, event_loop);
+        }
+    }
+
+    fn apply(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
+        match action {
+            MenuAction::None => {}
+            MenuAction::MissingScreen(key) => {
+                self.missing_screen = self.assets().text(key);
+                self.menu_focus = None;
+                self.drag_slider = None;
+                // Only one last-used control exists across the app: the title
+                // button that opened this screen stops being highlighted.
+                self.title_mut().clear_focus();
+                self.screens.push(ScreenId::Missing);
+            }
+            MenuAction::Push(screen) => {
+                if screen == ScreenId::Video {
+                    self.video = VideoState::new(&self.settings);
+                }
+                if screen == ScreenId::McRender {
+                    self.mcr.mode = Mode::List;
+                    self.mcr.scroll = 0;
+                    self.mcr.refresh_expired(&self.accounts);
+                }
+                if screen == ScreenId::Sound {
+                    self.sound_screen = SoundState::default();
+                }
+                self.menu_focus = None;
+                self.drag_slider = None;
+                self.title_mut().clear_focus();
+                self.screens.push(screen);
+            }
+            MenuAction::Pop => {
+                if self.screens.last().copied() == Some(ScreenId::McRender) {
+                    // Leaving the page abandons a pending sign-in; the worker
+                    // thread ends with its receiver.
+                    self.mcr.auth = None;
+                }
+                self.menu_focus = None;
+                self.drag_slider = None;
+                self.screens.pop();
+            }
+            MenuAction::Done => {
+                if self.screens.last().copied() == Some(ScreenId::Video)
+                    && self.commit_video()
+                {
+                    self.menu_focus = None;
+                    self.screens.pop();
+                }
+            }
+            MenuAction::Apply => {
+                self.commit_video();
+            }
+            MenuAction::Tab(tab) => {
+                self.video.tab = tab.min(menu::VIDEO_TABS.len() - 1);
+            }
+            MenuAction::Quit => event_loop.exit(),
+            MenuAction::GuiScale(value) => self.video.pending.gui_scale = value.max(0),
+            MenuAction::MaxFps(value) => {
+                self.video.pending.max_fps = value.clamp(10, MAX_FPS_UNLIMITED);
+            }
+            MenuAction::Vsync(enabled) => self.video.pending.vsync = enabled,
+            MenuAction::OptionsFov(value) => {
+                // Options sliders apply immediately, as in vanilla. The file is
+                // written on mouse release rather than on every drag event.
+                self.settings.fov = value.clamp(FOV_MIN, FOV_MAX);
+            }
+            MenuAction::SoundVolume(index, value) => {
+                let index = index.min(Category::COUNT - 1);
+                let category = Category::ALL[index];
+                let value = crate::settings::round_hundredths(value, 0.0, 1.0);
+                self.settings.sound_volumes[index] = value;
+                if let Some(sound) = self.sound.as_mut() {
+                    sound.set_volume(category, value);
+                }
+            }
+            MenuAction::SoundDeviceNext => {
+                // Vanilla lists the devices first, then "System Default".
+                let devices = self
+                    .sound
+                    .as_ref()
+                    .map(crate::audio::Engine::devices)
+                    .unwrap_or_default();
+                let current = devices
+                    .iter()
+                    .position(|device| *device == self.settings.sound_device);
+                let next = match current {
+                    None => devices.first().cloned().unwrap_or_default(),
+                    Some(index) if index + 1 < devices.len() => devices[index + 1].clone(),
+                    Some(_) => String::new(),
+                };
+                self.settings.sound_device = next.clone();
+                if let Some(sound) = self.sound.as_mut() {
+                    sound.set_device(&next);
+                }
+                self.save_settings();
+            }
+            MenuAction::ToggleSubtitles => {
+                self.settings.subtitles = !self.settings.subtitles;
+                self.save_settings();
+            }
+            MenuAction::ToggleDirectionalAudio => {
+                self.settings.directional_audio = !self.settings.directional_audio;
+                self.save_settings();
+            }
+            MenuAction::CycleMusicFrequency => {
+                self.settings.music_frequency = self.settings.music_frequency.next();
+                self.save_settings();
+            }
+            MenuAction::CycleMusicToast => {
+                self.settings.music_toast = self.settings.music_toast.next();
+                self.save_settings();
+            }
+            MenuAction::PanoramaSpeed(value) => {
+                self.settings.panorama_speed =
+                    crate::settings::round_hundredths(value, 0.0, 1.0);
+            }
+            MenuAction::ToggleDebug => {
+                self.settings.debug = !self.settings.debug;
+                // The toggle lives on the staged Video page, whose widgets read
+                // `pending`; keep the two in step so the label flips at once.
+                self.video.pending.debug = self.settings.debug;
+                self.save_settings();
+            }
+            MenuAction::MenuBlur(value) => self.settings.menu_blur = value.clamp(0, 100),
+            MenuAction::ChatDelay(seconds) => {
+                self.settings.chat_delay = crate::settings::round_tenths(
+                    seconds,
+                    0.0,
+                    crate::settings::CHAT_DELAY_MAX,
+                );
+            }
+            MenuAction::NotificationTime(seconds) => {
+                self.settings.notification_time = crate::settings::round_tenths(
+                    seconds,
+                    crate::settings::NOTIFICATION_TIME_MIN,
+                    crate::settings::NOTIFICATION_TIME_MAX,
+                );
+            }
+            MenuAction::Backend(kind) => {
+                self.video.pending.backend = kind.as_key().to_owned();
+            }
+            MenuAction::Language(index) => {
+                let Some(language) = self.assets().lang.languages.get(index) else {
+                    return;
+                };
+                let code = language.code.clone();
+                if self.assets_mut().lang.set_locale(&code) {
+                    self.settings.language = code;
+                    self.save_settings();
+                }
+            }
+            MenuAction::Scroll(direction) => {
+                let ui = self.ui();
+                menu::scroll_language(self.assets.as_ref().expect(ASSETS_LOADED), ui, &mut self.language, direction as f32);
+            }
+            MenuAction::HighContrast(enabled) => self.change_packs(|packs| {
+                if enabled {
+                    packs.enable(crate::assets::pack::HIGH_CONTRAST_ID);
+                } else {
+                    packs.disable(crate::assets::pack::HIGH_CONTRAST_ID);
+                }
+            }),
+            MenuAction::PackEnable(id) => self.change_packs(|packs| packs.enable(&id)),
+            MenuAction::PackDisable(id) => self.change_packs(|packs| packs.disable(&id)),
+            MenuAction::PackMove(id, up) => self.change_packs(|packs| packs.shift(&id, up)),
+            MenuAction::OpenPackFolder => self.open_pack_folder(),
+            MenuAction::McTab(tab) => {
+                self.mcr.tab = tab.min(crate::gui::config::TABS.len() - 1);
+                self.mcr.mode = Mode::List;
+            }
+            MenuAction::McPlayAccount(index) => self.play_account(index),
+            MenuAction::McMoveAccount(index, up) => {
+                if self.accounts.move_account(index, up) {
+                    self.save_accounts();
+                }
+            }
+            MenuAction::McRemoveAccountAt(index) => {
+                if index < self.accounts.list.len() {
+                    self.accounts.remove(index);
+                    let ui = self.ui();
+                    crate::gui::config::clamp_scroll(ui, &self.accounts, &mut self.mcr);
+                    self.save_accounts();
+                }
+            }
+            MenuAction::McAddAccount => {
+                self.mcr.mode = Mode::Choose;
+                self.mcr.last_error = None;
+                self.mcr.username.clear();
+            }
+            MenuAction::McChooseOffline => {
+                self.mcr.mode = Mode::Offline;
+                self.mcr.last_error = None;
+            }
+            MenuAction::McChooseMicrosoft => {
+                self.mcr.last_error = None;
+                self.mcr.start_login();
+            }
+            MenuAction::McCreateOffline => self.create_offline(),
+            MenuAction::McAuthBack => {
+                // A renewal started from Play belongs to the account list; a
+                // sign-in belongs to the offline-or-Microsoft chooser.
+                let renewing = self.mcr.auth.as_ref().is_some_and(|auth| auth.renewing);
+                self.mcr.auth = None;
+                match self.mcr.mode {
+                    Mode::Microsoft if renewing => self.mcr.mode = Mode::List,
+                    Mode::Offline | Mode::Microsoft => self.mcr.mode = Mode::Choose,
+                    _ => {
+                        // The first-launch chooser cannot be left without an
+                        // account; on the MCRender page Back returns to the
+                        // account list.
+                        if self.screens.last().copied() != Some(ScreenId::FirstAccount) {
+                            self.mcr.mode = Mode::List;
+                        }
+                    }
+                }
+            }
+            MenuAction::McOpenBrowser => {
+                if let Some(url) = self.mcr.auth.as_ref().and_then(|auth| auth.url.clone()) {
+                    open_url(&url);
+                }
+            }
+            MenuAction::McRedownload => {
+                let root = self.options.assets_root.clone();
+                self.mcr.last_error = None;
+                self.mcr.start_download(&root, true);
+            }
+            MenuAction::Placeholder(key) => {
+                println!("[menu] {key} (control not implemented yet)");
+            }
+        }
+    }
+
+    /// True while a username field on the current screen owns the keyboard.
+    fn typing_username(&self) -> bool {
+        self.mcr.mode == Mode::Offline
+            && matches!(
+                self.screens.last().copied(),
+                Some(ScreenId::McRender | ScreenId::FirstAccount)
+            )
+    }
+
+    /// Feed a key to the username field. Returns true when the field consumed
+    /// it, so typing a letter cannot also trigger a screen shortcut (Space
+    /// would otherwise press the focused button).
+    fn type_username(&mut self, event: &winit::event::KeyEvent) -> bool {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape | NamedKey::Tab | NamedKey::F11) => false,
+            Key::Named(NamedKey::Backspace) => {
+                self.mcr.username.backspace();
+                true
+            }
+            Key::Named(NamedKey::Enter) => {
+                self.create_offline();
+                true
+            }
+            _ => {
+                if let Some(text) = event.text.as_ref() {
+                    for ch in text.chars() {
+                        self.mcr.username.push(ch);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Create the offline account named in the username field: no token, and
+    /// the UUID Java derives from the name, like an offline launcher.
+    fn create_offline(&mut self) {
+        let name = self.mcr.username.text.trim().to_owned();
+        if let Some(err) = crate::accounts::offline_name_error(&name) {
+            self.mcr.last_error = Some(err.to_owned());
+            return;
+        }
+        let account = crate::accounts::Account::offline(&name);
+        println!("[accounts] offline {name} ({})", account.uuid);
+        self.accounts.insert(account);
+        self.mcr.scroll = 0;
+        self.mcr.username.clear();
+        self.mcr.last_error = None;
+        self.mcr.mode = Mode::List;
+        self.save_accounts();
+        if self.screens.last().copied() == Some(ScreenId::FirstAccount) {
+            self.screens.pop();
+            self.menu_focus = None;
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// "Play" on an account row: make it the account a launch would use and
+    /// refresh its Microsoft session.
+    fn play_account(&mut self, index: usize) {
+        let Some(account) = self.accounts.list.get(index).cloned() else {
+            return;
+        };
+        if !self.accounts.select(index) {
+            return;
+        }
+        self.mcr.last_error = None;
+        self.save_accounts();
+        // Refresh the session with the stored Microsoft refresh token, with the
+        // panel open while it runs. Only an account stored without one needs
+        // the full device-code sign-in.
+        match crate::gui::config::play_session(&account) {
+            Session::Renew => self.mcr.start_renew(account),
+            Session::SignIn => self.mcr.start_login(),
+            Session::Ready => {}
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Escape backs out of an account form first, then closes the screen. On
+    /// the boot screen there is nothing to go back to, so it quits.
+    fn escape(&mut self, event_loop: &ActiveEventLoop) {
+        if self.assets.is_none() {
+            event_loop.exit();
+            return;
+        }
+        let Some(screen) = self.screens.last().copied() else {
+            return;
+        };
+        if self.mcr.mode != Mode::List
+            && matches!(screen, ScreenId::McRender | ScreenId::FirstAccount)
+        {
+            self.apply(MenuAction::McAuthBack, event_loop);
+            return;
+        }
+        // The account chooser has no Escape: an account is required first.
+        if screen == ScreenId::FirstAccount {
+            return;
+        }
+        if screen == ScreenId::McRender {
+            self.mcr.auth = None;
+        }
+        self.menu_focus = None;
+        self.drag_slider = None;
+        self.screens.pop();
+    }
+
+    /// Run a change against the pack list, rebuild the stack and persist it.
+    /// Textures are re-resolved once per change, like vanilla's resource
+    /// reload, and every held handle is swapped for the new one.
+    fn change_packs(&mut self, change: impl FnOnce(&mut crate::assets::pack::Packs)) {
+        let before = self.assets().packs.applied.clone();
+        change(&mut self.assets_mut().packs);
+        // A click that cannot change the stack (moving the top pack further
+        // up, or the pinned default) must not re-decode every texture.
+        if self.assets().packs.applied == before {
+            return;
+        }
+        if let Err(err) = self.assets_mut().apply_packs() {
+            eprintln!("[packs] {err}");
+        }
+        self.release_gpu_textures();
+        self.settings.resource_packs = self.assets().packs.applied.clone();
+        self.save_settings();
+        let ui = self.ui();
+        packscreen::clamp_scroll(self.assets.as_ref().expect(ASSETS_LOADED), ui, &mut self.pack_screen);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// A resource reload re-decodes every texture, so the GPU copies of the
+    /// previous set are dead. They are re-uploaded lazily from the new
+    /// `Arc<Texture>`s on the next frame; without this the backends' upload
+    /// caches grew by ~300 MB over a handful of pack toggles.
+    fn release_gpu_textures(&mut self) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.purge_textures();
+        }
+        // Keep the decoded faces and the blur chain: the next frame's
+        // `panorama_for` checks `Assets::generation` and only re-decodes when
+        // the stack really changed the panorama art (a UI-only pack cannot).
+        // The heap is trimmed a moment later, once the dropped uploads and
+        // textures are actually gone.
+        self.trim_at = Some(Instant::now() + Duration::from_millis(800));
+    }
+
+    /// `pack.openFolder`: reveal the packs folder in the platform file manager.
+    fn open_pack_folder(&mut self) {
+        let dir = self.assets().packs.dir.clone();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            eprintln!("[packs] {}: {err}", dir.display());
+            return;
+        }
+        let opener = if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        if let Err(err) = Command::new(opener).arg(&dir).spawn() {
+            eprintln!("[packs] could not open {}: {err}", dir.display());
+        }
+    }
+
+    /// `PackSelectionScreen.onFilesDrop`: a zip or folder dropped on the pack
+    /// screen is copied into the packs folder and appears in the list.
+    fn drop_pack(&mut self, path: PathBuf) {
+        if self.screens.last().copied() != Some(ScreenId::ResourcePack) {
+            println!(
+                "[packs] open Resource Packs to install {}",
+                path.display()
+            );
+            return;
+        }
+        match crate::assets::pack::install(&self.assets().packs.dir, &path) {
+            Ok(id) => {
+                println!("[packs] added {id}");
+                if let Err(err) = self.assets_mut().rescan_packs() {
+                    eprintln!("[packs] {err}");
+                }
+                self.release_gpu_textures();
+                let ui = self.ui();
+                packscreen::clamp_scroll(self.assets.as_ref().expect(ASSETS_LOADED), ui, &mut self.pack_screen);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            Err(err) => eprintln!("[packs] {err}"),
+        }
+    }
+
+    /// Copy the staged Video Settings into the live settings. A backend change
+    /// rebuilds the renderer in place; the process, its window and its
+    /// connections keep running. Returns false when the switch failed and the
+    /// screen should stay open.
+    fn commit_video(&mut self) -> bool {
+        let mut pending = self.video.pending.clone();
+        pending.gui_scale = pending.gui_scale.max(0);
+        let target = pending.backend_kind();
+        let previous = self.settings.clone();
+        let vsync_changed = pending.vsync != previous.vsync;
+        self.settings = pending;
+        self.next_frame = Instant::now();
+        let faces = self.assets().panorama_set(&self.settings.panorama_set);
+        self.title_mut().set_faces(faces);
+
+        if target != self.backend {
+            if !self.switch_backend(target) {
+                // Keep everything except the backend choice that failed.
+                self.settings.backend = previous.backend;
+                self.save_settings();
+                return false;
+            }
+        } else if vsync_changed {
+            if let Some(renderer) = self.renderer.as_mut() {
+                if let Err(err) = renderer.set_vsync(self.settings.vsync) {
+                    eprintln!("[vsync] {err}");
+                }
+            }
+        }
+        self.save_settings();
+        true
+    }
+
+    /// Replace the renderer without restarting: the old context is dropped
+    /// first (two GL contexts cannot share one window), then the requested
+    /// backend is created on the existing window. On failure the previous
+    /// backend is recreated so the game keeps rendering.
+    fn switch_backend(&mut self, kind: BackendKind) -> bool {
+        if kind == self.backend && self.renderer.is_some() {
+            return true;
+        }
+        let Some(window) = self.window.clone() else {
+            return false;
+        };
+        let size = window.inner_size();
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        let previous = self.backend;
+        self.renderer = None;
+        self.frame = None;
+        match Renderer::create_with_fallback(
+            &window,
+            width,
+            height,
+            kind,
+            &self.settings.disabled_backends,
+        ) {
+            Ok((renderer, used)) => {
+                println!("renderer: {} ({})", renderer.name(), used.as_key());
+                self.renderer = Some(renderer);
+                self.backend = used;
+                self.settings.backend = used.as_key().to_owned();
+                self.settings
+                    .disabled_backends
+                    .retain(|entry| entry != used.as_key());
+                self.apply_vsync();
+                self.next_frame = Instant::now();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                true
+            }
+            Err(err) => {
+                eprintln!("[backend] {} failed to start:\n{err}", kind.label());
+                // Put the previous backend back so the window keeps drawing.
+                match Renderer::create_with_fallback(
+                    &window,
+                    width,
+                    height,
+                    previous,
+                    &self.settings.disabled_backends,
+                ) {
+                    Ok((renderer, used)) => {
+                        println!("renderer: {} ({})", renderer.name(), used.as_key());
+                        self.renderer = Some(renderer);
+                        self.backend = used;
+                        self.apply_vsync();
+                        self.next_frame = Instant::now();
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                    Err(err) => eprintln!("no usable backend:\n{err}"),
+                }
+                false
+            }
+        }
+    }
+
+    fn apply_vsync(&mut self) {
+        let enabled = self.settings.vsync;
+        eprintln!("[vsync] apply {enabled}");
+        if let Some(renderer) = self.renderer.as_mut() {
+            if let Err(err) = renderer.set_vsync(enabled) {
+                eprintln!("[vsync] {err}");
+            }
+        }
+    }
+
+    fn scroll(&mut self, delta: MouseScrollDelta) {
+        let vertical = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(position) => position.y as f32 / 40.0,
+        };
+        if vertical == 0.0 {
+            return;
+        }
+        let ui = self.ui();
+        let mouse = self.mouse_gui(ui);
+        match self.screens.last().copied() {
+            Some(ScreenId::Language) => {
+                menu::scroll_language(self.assets.as_ref().expect(ASSETS_LOADED), ui, &mut self.language, vertical)
+            }
+            Some(ScreenId::Sound) => {
+                menu::scroll_sound(ui, &mut self.sound_screen, vertical)
+            }
+            Some(ScreenId::ResourcePack) => {
+                packscreen::scroll_packs(
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    &mut self.pack_screen,
+                    mouse,
+                    vertical,
+                );
+            }
+            Some(ScreenId::McRender) => crate::gui::config::scroll_accounts(
+                ui,
+                &self.accounts,
+                &mut self.mcr,
+                vertical,
+            ),
+            _ => {}
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title(format!(
+                "{} {}",
+                crate::gui::title::NAME,
+                crate::gui::title::VERSION
+            ))
+            .with_inner_size(PhysicalSize::new(self.options.width, self.options.height));
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(err) => {
+                eprintln!("failed to create window: {err}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let requested = if self.options.backend_explicit {
+            self.options.backend
+        } else {
+            self.settings.backend_kind()
+        };
+        let (renderer, used) = match Renderer::create_with_fallback(
+            &window,
+            width,
+            height,
+            requested,
+            &self.settings.disabled_backends,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("[backend] {requested:?} failed to start:\n{err}");
+                if self.options.backend_explicit {
+                    match Renderer::create_with_fallback(
+                        &window,
+                        width,
+                        height,
+                        BackendKind::Auto,
+                        &self.settings.disabled_backends,
+                    ) {
+                        Ok((renderer, fallback)) => {
+                            // Remember what actually runs so Video Settings is
+                            // truthful after a pinned backend failed.
+                            self.settings.backend = fallback.as_key().to_owned();
+                            (renderer, fallback)
+                        }
+                        Err(err) => {
+                            eprintln!("no usable backend:\n{err}");
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                } else {
+                    // The backend picked in Video Settings is unusable. Disable
+                    // it and go back to whatever worked before the switch.
+                    if requested != BackendKind::Auto {
+                        self.settings.disable_backend(requested);
+                        eprintln!("[backend] disabled {}", requested.as_key());
+                    }
+                    self.settings.backend = BackendKind::Auto.as_key().to_owned();
+                    self.save_settings();
+                    let retry = self.settings.backend_kind();
+                    match Renderer::create_with_fallback(
+                        &window,
+                        width,
+                        height,
+                        retry,
+                        &self.settings.disabled_backends,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            eprintln!("no usable backend:\n{err}");
+                            event_loop.exit();
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        println!("renderer: {} ({})", renderer.name(), used.as_key());
+
+        self.renderer = Some(renderer);
+        self.backend = used;
+        self.apply_vsync();
+        self.window = Some(window.clone());
+        // The sound engine follows the window. A capture run is a frozen
+        // frame, so it stays silent and deterministic like `--screenshot`.
+        if self.options.capture.is_none() {
+            let mut sound = Engine::new(self.options.sound, &self.settings.sound_device);
+            println!("[sound] {}", sound.device());
+            for category in Category::ALL {
+                sound.set_volume(category, self.settings.sound_volumes[category.index()]);
+            }
+            self.sound = Some(sound);
+        }
+        self.last_frame = Instant::now();
+        self.next_frame = Instant::now();
+        self.last_resize = Instant::now();
+        self.update_cursor();
+        window.request_redraw();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                self.last_resize = Instant::now();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    let _ = renderer.resize(size.width, size.height);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                // A capture seeded through --cursor stays put; otherwise a
+                // synthetic move (or the tiling WM focusing the window) would
+                // replace it before the capture is taken.
+                if !self.cursor_locked {
+                    self.cursor = (position.x, position.y);
+                }
+                self.drag(event_loop);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if !self.cursor_locked {
+                    self.cursor = (-1.0, -1.0);
+                    self.set_cursor_icon(CursorIcon::Default);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => self.scroll(delta),
+            WindowEvent::DroppedFile(path) => self.drop_pack(path),
+            WindowEvent::MouseInput { state, button, .. } => {
+                // A capture is a frozen frame, not an interactive session.
+                if self.freeze {
+                    return;
+                }
+                let was_down = self.mouse_down;
+                self.mouse_down = state == ElementState::Pressed;
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    self.click(event_loop);
+                } else if !self.mouse_down && was_down {
+                    self.drag_slider = None;
+                    match self.screens.last().copied() {
+                        Some(ScreenId::Options)
+                        | Some(ScreenId::Accessibility)
+                        | Some(ScreenId::Sound) => {
+                            // Immediate-apply sliders are written once the drag
+                            // ends, not on every mouse-move event.
+                            self.save_settings();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.shift = modifiers.state().shift_key();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                // A capture is a frozen frame: keys must not type into it or
+                // press the highlighted button like a live session would.
+                if self.freeze {
+                    return;
+                }
+                if event.state == ElementState::Pressed {
+                    if self.typing_username() && self.type_username(&event) {
+                        self.update_cursor();
+                        return;
+                    }
+                    match event.logical_key {
+                        Key::Named(NamedKey::F11) => {
+                            if let Some(window) = &self.window {
+                                let fullscreen = window.fullscreen().is_some();
+                                window.set_fullscreen(if fullscreen {
+                                    None
+                                } else {
+                                    Some(Fullscreen::Borderless(None))
+                                });
+                            }
+                        }
+                        // Escape closes a sub-screen, but on the title screen it
+                        // does nothing: quitting goes through the Quit button.
+                        Key::Named(NamedKey::Escape) => self.escape(event_loop),
+                        // On the boot screen R retries a failed download.
+                        Key::Character(ref text) if self.assets.is_none() => {
+                            if text.eq_ignore_ascii_case("r") {
+                                self.retry_boot();
+                            }
+                        }
+                        // Tab / Shift+Tab move the last-used highlight. Arrow
+                        // keys do not move focus; left/right adjust a focused
+                        // slider below.
+                        Key::Named(NamedKey::Tab) => {
+                            let ui = self.ui();
+                            if self.screens.is_empty() {
+                                let forward = !self.shift;
+                        self.title_mut().focus_next(forward);
+                            } else {
+                                self.cycle_menu_focus(ui, !self.shift);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            self.adjust_focused_slider(-1, event_loop);
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            self.adjust_focused_slider(1, event_loop);
+                        }
+                        // Enter and Space activate the highlighted widget, or
+                        // the first widget on the screen when none is focused.
+                        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                            self.activate(event_loop);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                // In polled modes the frame was already drawn from
+                // `about_to_wait`. Drawing again here added a second swap per
+                // compositor frame, and that swap blocked on the next vblank:
+                // a fast frame was followed by a ~12 ms one, which is the
+                // visible 57-60 fps stutter in an otherwise 1 ms frame loop.
+                if std::env::var_os("SPLIT").is_some() {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        let _ = renderer.present();
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                } else if !self.polled_draw {
+                    self.draw(event_loop);
+                }
+                return;
+            }
+            _ => {}
+        }
+        // Cursor state follows hover changes, screen transitions, resizes and
+        // keyboard focus changes. Redraw does not need a second widget build.
+        self.update_cursor();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        if let Some(at) = self.trim_at {
+            if Instant::now() >= at {
+                self.trim_at = None;
+                // The frame that replaced the old textures still referenced
+                // them; purge its uploads too and hand the heap back.
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.purge_textures();
+                }
+                trim_heap();
+            }
+        }
+        if let Some(v) = std::env::var("MAXFPS").ok().and_then(|v| v.parse::<i32>().ok()) {
+            self.settings.max_fps = v.clamp(10, MAX_FPS_UNLIMITED);
+        }
+        if std::env::var_os("FORCE_VSYNC").is_some() {
+            self.settings.vsync = true;
+            self.settings.max_fps = MAX_FPS_UNLIMITED;
+        }
+        if self.settings.max_fps < MAX_FPS_UNLIMITED {
+            let budget = Duration::from_secs_f64(1.0 / self.settings.max_fps.max(1) as f64);
+            let now = Instant::now();
+            // Do not replay a huge burst after the app was suspended or the
+            // window was occluded for a long time.
+            if now.saturating_duration_since(self.next_frame) > budget * 4 {
+                self.next_frame = now;
+            }
+            if now < self.next_frame {
+                // Sleep until the fixed-rate deadline, then draw directly. A
+                // scheduler-delayed wake leaves the next deadline in the past,
+                // so subsequent frames catch up instead of permanently
+                // lowering the sustained rate (the old 240 cap degraded to
+                // ~160 because every late frame reset the deadline).
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+                return;
+            }
+            self.next_frame += budget;
+            event_loop.set_control_flow(ControlFlow::Poll);
+            self.polled_draw = true;
+            self.draw(event_loop);
+            return;
+        }
+        if self.settings.max_fps >= MAX_FPS_UNLIMITED && !self.settings.vsync {
+            // Frame-limit and vsync off: draw without a detour through the
+            // redraw event. The extra request/event round trip otherwise lets
+            // the X11 server coalesce frames and introduces multi-millisecond
+            // gaps. With vsync on, polling would only spin while the swap
+            // blocks.
+            event_loop.set_control_flow(ControlFlow::Poll);
+            self.polled_draw = true;
+            self.draw(event_loop);
+            return;
+        }
+        if std::env::var_os("SPLIT").is_some() {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            self.draw(event_loop);
+            return;
+        }
+        // Complement-driven mode: one draw per compositor frame callback.
+        self.polled_draw = false;
+        event_loop.set_control_flow(ControlFlow::Wait);
+        window.request_redraw();
+    }
+}
+
+fn print_bench(samples: &[f32]) {
+    if samples.len() < 2 {
+        println!("bench: not enough frames");
+        return;
+    }
+    // The first samples include window/pipeline warmup.
+    let warmup = samples.len().min(30);
+    let mut ms: Vec<f32> = samples[warmup..]
+        .iter()
+        .map(|dt| dt * 1000.0)
+        .filter(|ms| *ms > 0.0)
+        .collect();
+    if ms.is_empty() {
+        println!("bench: not enough frames");
+        return;
+    }
+    ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let at = |q: f32| ms[((ms.len() - 1) as f32 * q).round() as usize];
+    let mean: f32 = ms.iter().sum::<f32>() / ms.len() as f32;
+    println!(
+        "bench: {} frames ({} warmup dropped)  mean {:.2} ms ({:.1} fps)  min {:.2}  p50 {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}",
+        ms.len(),
+        warmup,
+        mean,
+        1000.0 / mean,
+        ms[0],
+        at(0.50),
+        at(0.95),
+        at(0.99),
+        ms[ms.len() - 1]
+    );
+}
+
+/// Open a sign-in URL in the platform browser.
+fn open_url(url: &str) {
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Err(err) = Command::new(opener).arg(url).spawn() {
+        eprintln!("[accounts] could not open {url}: {err}");
+    }
+}
+
+/// Return freed heap pages to the OS after a resource reload. Freed texture
+/// buffers are megabytes each and glibc keeps them in its arenas otherwise,
+/// which is what made a pack toggle look like it doubled resident memory.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}

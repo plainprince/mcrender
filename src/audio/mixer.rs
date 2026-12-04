@@ -1,0 +1,491 @@
+//! Voice mixing on the audio worker thread.
+//!
+//! The mixer owns every voice, resamples each one to 48 kHz with linear
+//! interpolation and sums them into one stereo block; the device only ever sees
+//! a single stream, so OpenAL, ALSA and the silent device behave the same.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+use crate::audio::decode::Stream;
+use crate::audio::{null, Category, Output, BLOCK_FRAMES, SAMPLE_RATE};
+
+/// What the mixer reports back to the UI thread.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// A menu track reached its end.
+    MusicFinished,
+    /// The device died and the mixer went silent.
+    DeviceLost(String),
+    /// The mixer reopened the output for another device.
+    DeviceChanged(String),
+}
+
+/// What the UI thread asks the mixer to play.
+pub enum Command {
+    Play {
+        /// The raw `.ogg` file, resolved through the pack stack.
+        bytes: Arc<[u8]>,
+        /// `Category::index()`.
+        category: usize,
+        /// Sounds.json volume times the call site's volume.
+        gain: f32,
+        pitch: f32,
+        /// A menu track: only one plays at a time.
+        music: bool,
+    },
+    StopMusic,
+    /// Reopen the output with another device. An empty name is the system
+    /// default. The mixer falls back to the silent device when the requested
+    /// one cannot be opened.
+    Reopen { device: String },
+    Shutdown,
+}
+
+struct Voice {
+    stream: Option<Stream>,
+    /// Interleaved stereo frames at the source rate, not played yet.
+    buffer: Vec<f32>,
+    /// Read position in source frames, `0.0..buffer frames`.
+    pos: f64,
+    /// Source frames per 48 kHz output frame: rate ratio times pitch.
+    step: f64,
+    gain: f32,
+    category: usize,
+    music: bool,
+    /// The decoder reported the end of the file.
+    eof: bool,
+    done: bool,
+}
+
+/// Decode at least this many frames ahead (~85 ms at 48 kHz) so a block never
+/// runs dry between packets.
+const AHEAD_FRAMES: usize = 4096;
+
+impl Voice {
+    fn new(bytes: Arc<[u8]>, category: usize, gain: f32, pitch: f32, music: bool) -> Option<Self> {
+        let stream = Stream::open(Arc::clone(&bytes)).ok()?;
+        let step = stream.sample_rate as f64 / SAMPLE_RATE as f64 * pitch.max(0.01) as f64;
+        let mut voice = Self {
+            stream: Some(stream),
+            buffer: Vec::with_capacity(AHEAD_FRAMES * 2),
+            pos: 0.0,
+            step,
+            gain,
+            category,
+            music,
+            eof: false,
+            done: false,
+        };
+        voice.fill();
+        Some(voice)
+    }
+
+    /// Decode until `AHEAD_FRAMES` are buffered *ahead of the read
+    /// position*. Measuring from the start of the buffer instead stopped a
+    /// long track at its first 4096 frames, because the buffer was already
+    /// that long and nothing was decoded.
+    fn fill(&mut self) {
+        while !self.eof {
+            let buffered = self.buffer.len() / 2;
+            if buffered as f64 - self.pos >= AHEAD_FRAMES as f64 {
+                break;
+            }
+            let next = self.stream.as_mut().map(Stream::next_stereo);
+            match next {
+                Some(Ok(Some(frames))) => self.buffer.extend_from_slice(&frames),
+                // A decode error ends the voice like the end of the file.
+                Some(Ok(None)) | Some(Err(_)) | None => self.eof = true,
+            }
+        }
+    }
+
+    fn gain(&self, volumes: &[AtomicU32; Category::COUNT]) -> f32 {
+        let category = f32::from_bits(volumes[self.category].load(Ordering::Relaxed));
+        let master = f32::from_bits(volumes[Category::Master.index()].load(Ordering::Relaxed));
+        // `Options.getFinalSoundSourceVolume`: a category is multiplied by
+        // Master, but a MASTER sound is only multiplied by Master once.
+        if self.category == Category::Master.index() {
+            self.gain * master
+        } else {
+            self.gain * category * master
+        }
+    }
+
+    /// Mix one block. Every voice is advanced even when it is muted, so
+    /// unmuting resumes mid-track like vanilla's running sound.
+    fn mix(&mut self, out: &mut [f32], volumes: &[AtomicU32; Category::COUNT]) {
+        let gain = self.gain(volumes);
+        let frames = out.len() / 2;
+        for frame in 0..frames {
+            let base = self.pos.floor();
+            let mut index = base as usize;
+            if index + 1 >= self.buffer.len() / 2 {
+                self.fill();
+                index = base as usize;
+                if index + 1 >= self.buffer.len() / 2 {
+                    if self.eof {
+                        self.done = true;
+                        break;
+                    }
+                    // The decoder produced nothing without reporting the end;
+                    // treat it as a truncated file.
+                    self.done = true;
+                    break;
+                }
+            }
+            let fraction = (self.pos - base) as f32;
+            let at = index * 2;
+            let left = self.buffer[at] + (self.buffer[at + 2] - self.buffer[at]) * fraction;
+            let right = self.buffer[at + 1] + (self.buffer[at + 3] - self.buffer[at + 1]) * fraction;
+            out[frame * 2] += left * gain;
+            out[frame * 2 + 1] += right * gain;
+            self.pos += self.step;
+        }
+        // Drop the frames that are already behind the read position; the
+        // buffer then stays close to `AHEAD_FRAMES` instead of growing to
+        // the size of the whole file.
+        if self.pos > 8192.0 {
+            let drop = self.pos as usize;
+            if drop * 2 <= self.buffer.len() {
+                self.buffer.drain(..drop * 2);
+                self.pos -= drop as f64;
+            }
+        }
+    }
+}
+
+/// Own the mixer thread until the app quits.
+pub fn run(
+    mut output: Box<dyn Output>,
+    backend: super::Backend,
+    volumes: Arc<[AtomicU32; Category::COUNT]>,
+    commands: Receiver<Command>,
+    events: Sender<Event>,
+) {
+    let mut voices: Vec<Voice> = Vec::new();
+    let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+    let mut pcm = vec![0i16; BLOCK_FRAMES * 2];
+    loop {
+        let mut shutdown = false;
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                Command::Play {
+                    bytes,
+                    category,
+                    gain,
+                    pitch,
+                    music,
+                } => {
+                    if music {
+                        voices.retain(|voice| !voice.music);
+                    }
+                    match Voice::new(bytes, category, gain, pitch, music) {
+                        Some(voice) => voices.push(voice),
+                        None => eprintln!("[sound] a sound could not be decoded"),
+                    }
+                }
+                Command::StopMusic => voices.retain(|voice| !voice.music),
+                Command::Reopen { device } => {
+                    // Vanilla reloads the sound manager on a device change, so
+                    // nothing keeps playing on the old device.
+                    let opened = super::output::open_named(backend, &device);
+                    let name = opened.name().to_owned();
+                    eprintln!("[sound] {name}");
+                    voices.clear();
+                    output = opened;
+                    let _ = events.send(Event::DeviceChanged(name));
+                }
+                Command::Shutdown => shutdown = true,
+            }
+        }
+        if shutdown {
+            break;
+        }
+
+        block.fill(0.0);
+        for voice in &mut voices {
+            voice.mix(&mut block, &volumes);
+        }
+        let finished_music = voices
+            .iter()
+            .any(|voice| voice.done && voice.music);
+        voices.retain(|voice| !voice.done);
+
+        for (out, sample) in pcm.iter_mut().zip(&block) {
+            // Clamp once, in the mixer: every device gets the same 16-bit
+            // stream and oversubscribed mixes cannot wrap around.
+            *out = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
+        if !output.write(&pcm) {
+            let name = output.name().to_owned();
+            eprintln!("[sound] {name} stopped; going silent");
+            let _ = events.send(Event::DeviceLost(name));
+            output = Box::new(null::Null::new());
+        }
+        if finished_music {
+            let _ = events.send(Event::MusicFinished);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc::channel;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{Command, Voice, BLOCK_FRAMES};
+    use crate::audio::{Category, Output, SAMPLE_RATE};
+
+    /// An output that hands every block to the test instead of a device.
+    struct Capture {
+        blocks: std::sync::mpsc::Sender<Vec<i16>>,
+    }
+
+    impl Output for Capture {
+        fn name(&self) -> &str {
+            "test capture"
+        }
+
+        fn write(&mut self, samples: &[i16]) -> bool {
+            self.blocks.send(samples.to_vec()).is_ok()
+        }
+    }
+
+    /// The whole path for one press: the real click is decoded on the mixer
+    /// thread, mixed and handed to the device as audible samples.
+    #[test]
+    fn the_click_is_audible_through_the_mixer() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !crate::assets::download::installed(root) {
+            eprintln!("assets are not downloaded yet; skipping");
+            return;
+        }
+        let assets = crate::assets::Assets::load(root).expect("assets");
+        let bytes = assets
+            .sound_bytes("random/click_stereo")
+            .expect("the click sound is downloaded");
+        let volumes = Arc::new(std::array::from_fn(|_| {
+            AtomicU32::new(1.0f32.to_bits())
+        }));
+        let (commands, command_rx) = channel();
+        let (blocks, block_rx) = channel();
+        let (events, _event_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            super::run(
+                Box::new(Capture { blocks }),
+                crate::audio::Backend::Null,
+                Arc::clone(&volumes),
+                command_rx,
+                events,
+            )
+        });
+        commands
+            .send(Command::Play {
+                bytes,
+                category: Category::Master.index(),
+                gain: 0.25,
+                pitch: 1.0,
+                music: false,
+            })
+            .expect("mixer accepts the click");
+        let mut peak = 0.0f32;
+        let mut silent_blocks = 0;
+        while silent_blocks < 50 {
+            let Ok(block) = block_rx.recv_timeout(Duration::from_secs(2)) else {
+                break;
+            };
+            for sample in block {
+                let value = sample as f32 / 32768.0;
+                peak = peak.max(value.abs());
+            }
+            if peak > 0.0 {
+                break;
+            }
+            silent_blocks += 1;
+        }
+        let _ = commands.send(Command::Shutdown);
+        worker.join().expect("mixer thread ends");
+        // A click at vanilla's 0.25 volume is quiet but not silent.
+        assert!(peak > 0.0005, "peak {peak}");
+        assert!(peak <= 0.25, "peak {peak} is louder than its volume");
+    }
+
+    fn volumes() -> [AtomicU32; Category::COUNT] {
+        std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits()))
+    }
+
+    /// Mix a held note: the sample rate of the file is 48 kHz, so the output
+    /// must contain the same waveform at the same level.
+    #[test]
+    fn voices_resample_and_mix() {
+        let volumes = volumes();
+        let mut voice = Voice {
+            stream: None,
+            // A full-scale square wave at the source rate: 48 frames high,
+            // 48 frames low.
+            buffer: (0..SAMPLE_RATE as usize / 50)
+                .flat_map(|frame| {
+                    let value = if frame % 96 < 48 { 0.5 } else { -0.5 };
+                    [value, value]
+                })
+                .collect(),
+            pos: 0.0,
+            step: 1.0,
+            gain: 0.5,
+            category: Category::Record.index(),
+            music: false,
+            eof: true,
+            done: false,
+        };
+        let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+        voice.mix(&mut block, &volumes);
+        let peak = block.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        // The voice gain (0.5) times the category gain (1.0) times 0.5.
+        assert!((peak - 0.25).abs() < 1e-3, "peak {peak}");
+        assert!(block.iter().any(|sample| *sample > 0.0));
+        assert!(block.iter().any(|sample| *sample < 0.0));
+    }
+
+    /// A menu track is a 1.7 MB file, streamed straight through the mixer
+    /// without decoding it up front; its first audible sample must arrive.
+    #[test]
+    fn menu_tracks_stream_into_the_mix() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !crate::assets::download::installed(root) {
+            eprintln!("assets are not downloaded yet; skipping");
+            return;
+        }
+        let assets = crate::assets::Assets::load(root).expect("assets");
+        let entry = assets
+            .sounds
+            .entries("music.menu")
+            .iter()
+            .find(|entry| assets.sound_bytes(&entry.name).is_some())
+            .expect("a menu track is downloaded");
+        let bytes = assets.sound_bytes(&entry.name).expect("track bytes");
+        let volumes = Arc::new(std::array::from_fn(|_| {
+            AtomicU32::new(1.0f32.to_bits())
+        }));
+        let (commands, command_rx) = channel();
+        let (blocks, block_rx) = channel();
+        let (events, _event_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            super::run(
+                Box::new(Capture { blocks }),
+                crate::audio::Backend::Null,
+                Arc::clone(&volumes),
+                command_rx,
+                events,
+            )
+        });
+        commands
+            .send(Command::Play {
+                bytes,
+                category: Category::Music.index(),
+                gain: entry.volume,
+                pitch: 1.0,
+                music: true,
+            })
+            .expect("mixer accepts the track");
+        // A menu track may open with a few seconds of quiet intro.
+        let mut peak = 0.0f32;
+        for _ in 0..400 {
+            let Ok(block) = block_rx.recv_timeout(Duration::from_secs(2)) else {
+                break;
+            };
+            for sample in block {
+                peak = peak.max((sample as f32 / 32768.0).abs());
+            }
+            if peak > 0.0 {
+                break;
+            }
+        }
+        let _ = commands.send(Command::Shutdown);
+        worker.join().expect("mixer thread ends");
+        // `music.menu` is listed at 1.0 for the menu tracks.
+        assert!(peak > 0.001, "the menu track was silent");
+    }
+
+    /// A menu track is 195 s long; mixing ten seconds must not run it dry.
+    /// The read-ahead used to measure from the start of the buffer, so the
+    /// track "ended" after the first 4096 frames (~0.09 s).
+    #[test]
+    fn a_long_track_keeps_playing() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !crate::assets::download::installed(root) {
+            eprintln!("assets are not downloaded yet; skipping");
+            return;
+        }
+        let assets = crate::assets::Assets::load(root).expect("assets");
+        let bytes = assets
+            .sound_bytes("music/menu/menu1")
+            .expect("the menu track is downloaded");
+        let volumes: [AtomicU32; Category::COUNT] =
+            std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits()));
+        let mut voice = Voice::new(bytes, Category::Music.index(), 1.0, 1.0, true)
+            .expect("the track decodes");
+        let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+        // 48 kHz / 512 frames = 93.75 blocks per second.
+        let blocks = (SAMPLE_RATE as usize / BLOCK_FRAMES) * 10;
+        for index in 0..blocks {
+            block.fill(0.0);
+            voice.mix(&mut block, &volumes);
+            assert!(!voice.done, "the track ended after {index} blocks");
+        }
+        // 10 s in, the 195 s track is still streaming from its decoder.
+        assert!(voice.buffer.len() > 0);
+    }
+
+    /// Master at 0 silences every voice, including one in another category.
+    #[test]
+    fn master_volume_scales_every_category() {
+        let mut volumes = volumes();
+        volumes[Category::Master.index()].store(0.0f32.to_bits(), Ordering::Relaxed);
+        let mut voice = Voice {
+            stream: None,
+            buffer: vec![1.0; 4096],
+            pos: 0.0,
+            step: 1.0,
+            gain: 1.0,
+            category: Category::Player.index(),
+            music: false,
+            eof: true,
+            done: false,
+        };
+        let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+        voice.mix(&mut block, &volumes);
+        assert!(block.iter().all(|sample| *sample == 0.0));
+    }
+
+    /// `getFinalSoundSourceVolume` multiplies other categories by Master but
+    /// not MASTER itself; squaring it made every UI click quieter than
+    /// vanilla at a reduced master volume.
+    #[test]
+    fn master_category_is_not_squared() {
+        let mut volumes = volumes();
+        volumes[Category::Master.index()]
+            .store(0.5f32.to_bits(), Ordering::Relaxed);
+        let voice = |category: Category| Voice {
+            stream: None,
+            buffer: vec![1.0; 4096],
+            pos: 0.0,
+            step: 1.0,
+            gain: 0.25,
+            category: category.index(),
+            music: false,
+            eof: true,
+            done: false,
+        };
+        // A UI click (MASTER) at 0.25 and Master at 50% is 0.125.
+        assert!((voice(Category::Master).gain(&volumes) - 0.125).abs() < 1e-6);
+        // Music is 0.25 * 1.0 * 0.5.
+        assert!((voice(Category::Music).gain(&volumes) - 0.125).abs() < 1e-6);
+        volumes[Category::Music.index()]
+            .store(0.5f32.to_bits(), Ordering::Relaxed);
+        assert!((voice(Category::Music).gain(&volumes) - 0.0625).abs() < 1e-6);
+    }
+}
