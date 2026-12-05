@@ -405,6 +405,13 @@ enum Api {
 
 impl GlSurface {
     pub fn new(window: Arc<Window>, kind: BackendKind) -> Result<Self, String> {
+        // Apple's fixed-function 1.x support is broken, and `BackendKind::parse`
+        // refuses `gl1` there; an `options.txt` written elsewhere can still ask
+        // for it, so fail cleanly instead of opening a window that draws
+        // nothing.
+        if kind == BackendKind::Gl1 && !crate::gfx::gl1_available() {
+            return Err("OpenGL 1.x is not supported on macOS".into());
+        }
         let candidates: Vec<(Api, u32, u32)> = match kind {
             BackendKind::Gl4 => vec![(Api::Desktop, 4, 6), (Api::Desktop, 4, 5), (Api::Desktop, 4, 3), (Api::Desktop, 4, 1)],
             BackendKind::Gl3 => vec![(Api::Desktop, 3, 3), (Api::Desktop, 3, 0), (Api::Gles, 3, 0)],
@@ -417,16 +424,23 @@ impl GlSurface {
             // Programmable contexts first. Desktop 1.2 only after GLES 2.0:
             // several drivers fail the desktop 2.1 request but expose a
             // perfectly good GLES 3.x context, and taking 1.2 first silently
-            // dropped the generic `gl` backend into fixed function.
-            _ => vec![
-                (Api::Desktop, 4, 6),
-                (Api::Desktop, 3, 3),
-                (Api::Desktop, 2, 1),
-                (Api::Gles, 2, 0),
-                (Api::Gles, 1, 1),
-                (Api::Desktop, 1, 2),
-                (Api::Desktop, 1, 1),
-            ],
+            // dropped the generic `gl` backend into fixed function. EGL has no
+            // macOS support and Apple's fixed-function contexts are broken, so
+            // the generic chain stops at 2.1 there.
+            _ => {
+                let mut chain = vec![
+                    (Api::Desktop, 4, 6),
+                    (Api::Desktop, 3, 3),
+                    (Api::Desktop, 2, 1),
+                ];
+                if crate::gfx::gl1_available() {
+                    chain.push((Api::Gles, 2, 0));
+                    chain.push((Api::Gles, 1, 1));
+                    chain.push((Api::Desktop, 1, 2));
+                    chain.push((Api::Desktop, 1, 1));
+                }
+                chain
+            }
         };
         let size = window.inner_size();
         let width = size.width.max(1);

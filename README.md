@@ -51,8 +51,8 @@ has no identity; the same chooser stays available from
 | `gl4` | OpenGL 4.6 → 4.5 → 4.3 → 4.1 core, GLSL 330 core. |
 | `gl3` | OpenGL 3.3 core (GLSL 330) or 3.0 (GLSL 130). |
 | `gl2` | OpenGL 2.1 (GLSL 120), or GLES 2.0/3.x (GLSL ES 100/300). |
-| `gl1` | Fixed-function pipeline (OpenGL 1.x and GLES 1.1): client-side vertex arrays, no shaders at all. |
-| `gl` | CLI-only generic fallback: desktop 4.6 → 3.3 → 2.1, then GLES 2.0/1.1, then desktop 1.2 (fixed function). The Video Settings page lists `gl4`/`gl3`/`gl2`/`gl1` separately instead. |
+| `gl1` | Fixed-function pipeline (OpenGL 1.x and GLES 1.1): client-side vertex arrays, no shaders at all. Not available on macOS: Apple's fixed-function path is broken, so Video Settings hides it and `--backend gl1` fails there. |
+| `gl` | CLI-only generic fallback: desktop 4.6 → 3.3 → 2.1, then GLES 2.0/1.1, then desktop 1.2 (fixed function). The Video Settings page lists `gl4`/`gl3`/`gl2`/`gl1` separately instead. On macOS the chain stops at 2.1 (no EGL, no working fixed function). |
 | `software` | CPU rasteriser, the reference used for verification. |
 
 OpenGL contexts are created with glutin; rendering uses glow plus the legacy
@@ -61,7 +61,18 @@ straight from the driver for the fixed-function path. The wgpu backends start
 from baseline WebGPU limits and then widen them to the adapter's real texture
 limits, so 4K surfaces work while old drivers still initialise; they choose a
 non-sRGB surface/texture format so blending happens in the same space as
-vanilla OpenGL.
+vanilla OpenGL, and they request the high-performance adapter, so a Mac with an
+discrete GPU renders Metal on the discrete one instead of the integrated one.
+
+`MCRENDER_TRACE=1` prints the adapter the wgpu backend picked, the surface's
+formats and present modes, and one line per slow frame with the time spent
+acquiring the swapchain image, encoding, submitting and presenting. That
+separates a presenter/driver stall from the cost of rendering, which is the
+first thing to check when one wgpu backend is slower than OpenGL:
+
+```sh
+MCRENDER_TRACE=1 cargo run --release -- --backend metal --bench 6
+```
 
 ### Settings, language and widgets
 

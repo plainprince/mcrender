@@ -2659,25 +2659,34 @@ impl ApplicationHandler for App {
         if self.settings.max_fps < MAX_FPS_UNLIMITED {
             let budget = Duration::from_secs_f64(1.0 / self.settings.max_fps.max(1) as f64);
             let now = Instant::now();
-            // Do not replay a huge burst after the app was suspended or the
-            // window was occluded for a long time.
-            if now.saturating_duration_since(self.next_frame) > budget * 4 {
+            // A slot the last frame overran is skipped, never replayed.
+            // `next_frame += budget` on an already-past deadline draws the
+            // next frames back to back with no wait, and the loop then stalls
+            // for as long as it burst. Only a wait longer than one budget
+            // rewrites the deadline, so a slightly late wake keeps the phase.
+            if now.saturating_duration_since(self.next_frame) > budget {
                 self.next_frame = now;
             }
             if now < self.next_frame {
-                // Sleep until the fixed-rate deadline, then draw directly. A
-                // scheduler-delayed wake leaves the next deadline in the past,
-                // so subsequent frames catch up instead of permanently
-                // lowering the sustained rate (the old 240 cap degraded to
-                // ~160 because every late frame reset the deadline).
+                // Sleep until the fixed-rate deadline, then draw directly.
+                // The deadline is not reset on a late wake, so a scheduler
+                // that oversleeps slightly does not lower the sustained rate.
                 event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
                 return;
             }
             self.next_frame += budget;
             event_loop.set_control_flow(ControlFlow::Poll);
-            self.present_on_redraw = true;
+            // The cap timer is the only clock here. Presenting on the redraw
+            // callback as well hands the swap to the compositor's clock, and
+            // the two drift against each other: the swap waits for the window
+            // server, one or more deadlines pass, and the loop then has to
+            // choose between dropping frames and bursting through them - the
+            // "steady 120, then a hitch to 60 for a moment" pattern. Present
+            // the frame this loop just finished instead, and do not ask for a
+            // redraw: `RedrawRequested` draws when `present_on_redraw` is
+            // false, which would double the frame rate behind the timer.
+            self.present_on_redraw = false;
             self.draw(event_loop);
-            window.request_redraw();
             return;
         }
         if self.settings.max_fps >= MAX_FPS_UNLIMITED && !self.settings.vsync {

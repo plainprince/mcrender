@@ -772,12 +772,27 @@ impl WgpuSurface {
         let surface: wgpu::Surface<'static> = instance
             .create_surface(window.clone())
             .map_err(|err| format!("create surface: {err}"))?;
+        // Prefer the discrete GPU. `LowPower` selects the integrated part on a
+        // Mac that has both, and this renderer is fill-bound (a full-window
+        // panorama dominates every menu), so the weaker GPU costs most of the
+        // frame rate. Apple Silicon has a single GPU, where this is a no-op;
+        // the adapter that ends up chosen is printed below, so a slow Metal
+        // run can be told apart from a slow GPU.
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
         }))
         .ok_or_else(|| format!("no {backends:?} adapter"))?;
+        {
+            // Which GPU actually got picked matters when the answer to "why is
+            // this backend slower" is two adapters.
+            let info = adapter.get_info();
+            println!(
+                "[wgpu] {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            );
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("mcrender"),
@@ -803,6 +818,12 @@ impl WgpuSurface {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
+        if std::env::var_os("MCRENDER_TRACE").is_some() {
+            eprintln!(
+                "[trace] surface formats {:?} present_modes {:?} alpha {:?}",
+                caps.formats, caps.present_modes, caps.alpha_modes
+            );
+        }
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -856,6 +877,8 @@ impl WgpuSurface {
     }
 
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
+        let trace = std::env::var_os("MCRENDER_TRACE").is_some();
+        let t_acquire = std::time::Instant::now();
         self.resize(frame.width, frame.height);
         let output = match self.surface.get_current_texture() {
             Ok(output) => output,
@@ -867,12 +890,32 @@ impl WgpuSurface {
             }
             Err(err) => return Err(format!("surface: {err}")),
         };
+        let acquire = t_acquire.elapsed();
+        let t_encode = std::time::Instant::now();
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let command = self.core.encode(frame, &view);
+        let encode = t_encode.elapsed();
+        let t_submit = std::time::Instant::now();
         self.core.queue.submit([command]);
+        let submit = t_submit.elapsed();
+        let t_present = std::time::Instant::now();
         output.present();
+        let present = t_present.elapsed();
+        if trace {
+            let total = acquire + encode + submit + present;
+            if total.as_micros() > 800 {
+                eprintln!(
+                    "[trace] wgpu acquire {:.2} encode {:.2} submit {:.2} present {:.2} = {:.2} ms",
+                    acquire.as_secs_f64() * 1000.0,
+                    encode.as_secs_f64() * 1000.0,
+                    submit.as_secs_f64() * 1000.0,
+                    present.as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0
+                );
+            }
+        }
         Ok(())
     }
 }

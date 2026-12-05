@@ -37,7 +37,16 @@ impl BackendKind {
             "gl4" | "opengl4" | "gl4.6" => Ok(Self::Gl4),
             "gl3" | "opengl3" | "gl3.3" => Ok(Self::Gl3),
             "gl2" | "opengl2" | "gl2.1" => Ok(Self::Gl2),
-            "gl1" | "opengl1" | "gl1.2" => Ok(Self::Gl1),
+            "gl1" | "opengl1" | "gl1.2" => {
+                if gl1_available() {
+                    Ok(Self::Gl1)
+                } else {
+                    // Apple's driver only exposes the deprecated
+                    // fixed-function profile through legacy bindings that do
+                    // not work here, so there is nothing to fall back to.
+                    Err("OpenGL 1.x is not supported on macOS".into())
+                }
+            }
             other => Err(format!(
                 "unknown backend `{other}` (auto, software, vulkan, d3d12, metal, gl, gl4, gl3, gl2, gl1)"
             )),
@@ -85,7 +94,8 @@ impl BackendKind {
     /// the ones that failed to start before. Every OpenGL generation is a
     /// separate choice: fixed-function GL 1.x is much slower than the
     /// programmable paths and must never be picked implicitly when the player
-    /// selected something newer.
+    /// selected something newer. Apple's GL 1.x path does not work at all and
+    /// is not offered there (see [`gl1_available`]).
     pub fn visible_choices(disabled: &[String]) -> Vec<Self> {
         let mut choices = vec![Self::Auto];
         // Platform-native wgpu backends first.
@@ -99,6 +109,9 @@ impl BackendKind {
             }
         }
         for kind in [Self::Gl4, Self::Gl3, Self::Gl2, Self::Gl1] {
+            if kind == Self::Gl1 && !gl1_available() {
+                continue;
+            }
             if !choices.contains(&kind) {
                 choices.push(kind);
             }
@@ -111,6 +124,12 @@ impl BackendKind {
         });
         choices
     }
+}
+
+/// Whether fixed-function OpenGL 1.x can be offered at all. Apple's driver is
+/// broken for it, so macOS never lists, parses or falls back to it.
+pub const fn gl1_available() -> bool {
+    !cfg!(target_os = "macos")
 }
 
 /// Preferred order for `--backend auto` on this platform. The versioned GL
@@ -155,7 +174,7 @@ use crate::gui::Rect;
 mod tests {
     use std::sync::Arc;
 
-    use super::{auto_order, BackendKind, Command, Frame, Painter};
+    use super::{auto_order, gl1_available, BackendKind, Command, Frame, Painter};
     use crate::assets::Texture;
     use crate::gui::Rect;
 
@@ -205,18 +224,20 @@ mod tests {
     #[test]
     fn video_settings_lists_every_gl_generation() {
         let choices = BackendKind::visible_choices(&[]);
-        for kind in [
-            BackendKind::Gl4,
-            BackendKind::Gl3,
-            BackendKind::Gl2,
-            BackendKind::Gl1,
-        ] {
+        for kind in [BackendKind::Gl4, BackendKind::Gl3, BackendKind::Gl2] {
             assert!(choices.contains(&kind), "{kind:?} missing from {choices:?}");
         }
+        // Apple's fixed-function path is broken, so it is not a choice there.
+        assert_eq!(
+            choices.contains(&BackendKind::Gl1),
+            gl1_available(),
+            "gl1 in {choices:?}"
+        );
         // The generic wrapper would hide which version actually runs, and can
         // fall through to fixed function.
         assert!(!choices.contains(&BackendKind::Gl));
         assert_eq!(BackendKind::Gl1.label(), "OpenGL 1.x (fixed)");
+        assert_eq!(BackendKind::parse("gl1").is_ok(), gl1_available());
     }
 
     #[test]

@@ -200,7 +200,8 @@ fn print_help() {
          \x20   --help              show this help\n\n\
          Auto picks Direct3D 12 on Windows, Vulkan on Linux, Metal on macOS and\n\
          falls back through OpenGL 4.x/3.3/2.1, then to the software rasteriser.\n\
-         Fixed-function OpenGL 1.x is opt-in only (--backend gl1).\n\n\
+         Fixed-function OpenGL 1.x is opt-in only (--backend gl1) and is not\n\
+         available on macOS.\n\n\
          The vanilla assets are downloaded from Mojang on first launch; the game\n\
          then asks for an offline username or a Microsoft account. Both stay\n\
          editable on the MCRender page in Options."
@@ -380,9 +381,15 @@ fn render_pixels(frame: &Frame, backend: BackendKind) -> Result<Vec<u32>, String
 fn list_backends() {
     println!("mcrender backend probe");
     println!("  software: always available (CPU reference rasteriser)");
-    println!(
-        "  opengl: gl4 (4.6-4.1 core), gl3 (3.3/3.0), gl2 (2.1), gl1 (fixed function); probed when a window opens"
-    );
+    if crate::gfx::gl1_available() {
+        println!(
+            "  opengl: gl4 (4.6-4.1 core), gl3 (3.3/3.0), gl2 (2.1), gl1 (fixed function); probed when a window opens"
+        );
+    } else {
+        println!(
+            "  opengl: gl4 (4.6-4.1 core), gl3 (3.3/3.0), gl2 (2.1); gl1 is unsupported on macOS; probed when a window opens"
+        );
+    }
     for (name, backends) in [
         ("vulkan", wgpu::Backends::VULKAN),
         ("d3d12", wgpu::Backends::DX12),
