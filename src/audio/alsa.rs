@@ -111,9 +111,10 @@ pub fn open(device: &str) -> Result<Self, String> {
                 if pointer.is_null() {
                     status.to_string()
                 } else {
-                    // `c_char` is unsigned on ARM and signed on x86, so the
-                    // C string pointer is cast once rather than typed as i8.
-                    CStr::from_ptr(pointer as *const u8)
+                    // `c_char` is unsigned on some targets (aarch64 Linux)
+                    // and signed on others (macOS, Windows), so the C string
+                    // pointer is cast to `c_char` rather than to `i8`.
+                    CStr::from_ptr(pointer.cast::<std::ffi::c_char>())
                         .to_string_lossy()
                         .into_owned()
                 }

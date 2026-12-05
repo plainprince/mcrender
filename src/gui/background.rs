@@ -218,7 +218,7 @@ pub fn prune_cache(dir: &std::path::Path, keep: usize) -> usize {
 /// still running. `save_cache` names the temporary after its process, so on
 /// Linux a nonexistent process means nobody can finish that rename.
 fn temporary_is_stale(
-    path: &std::path::Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] path: &std::path::Path,
     modified: Option<std::time::SystemTime>,
 ) -> bool {
     #[cfg(target_os = "linux")]

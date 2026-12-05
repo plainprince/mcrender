@@ -213,7 +213,7 @@ pub fn devices() -> Vec<String> {
         let mut names = Vec::new();
         let mut cursor = pointer;
         loop {
-            let name = CStr::from_ptr(cursor as *const u8);
+            let name = CStr::from_ptr(cursor.cast::<std::ffi::c_char>());
             if name.is_empty() {
                 break;
             }
@@ -278,8 +278,8 @@ impl OpenAl {
                 if pointer.is_null() {
                     String::new()
                 } else {
-                    // `c_char` is unsigned on ARM and signed on x86.
-                    CStr::from_ptr(pointer as *const u8)
+                    // `c_char` is unsigned on some targets and signed on others.
+                    CStr::from_ptr(pointer.cast::<std::ffi::c_char>())
                         .to_string_lossy()
                         .into_owned()
                 }
