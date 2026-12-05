@@ -304,10 +304,12 @@ disabledBackends:     # comma-separated backends that failed to start
   `Buffer::present` blocks until the display server (and the compositor behind
   it) releases the frame, so pushing from the frame loop made the loop wait
   for the display on every frame. Finished pixels are now handed to a
-  `present` worker that owns the surface; three buffers rotate between the
-  rasteriser, a waiting slot and the display server, and a buffer is only
-  handed back after `present` released it, so the compositor never reads
-  memory the loop is writing. Frames coalesce in the waiting slot: a newer
+  `present` worker that owns the surface (macOS builds it on the main thread
+  before that worker starts, because softbuffer's Core Graphics backend can
+  only take the window's `NSView` there, then hands it over); three buffers
+  rotate between the rasteriser, a waiting slot and the display server, and a
+  buffer is only handed back after `present` released it, so the compositor
+  never reads memory the loop is writing. Frames coalesce in the waiting slot: a newer
   frame replaces a queued one whose buffer is recycled immediately, so the
   loop is never made to wait for frames nobody will see. Measured at
   1642x1788 (GUI 547x596) on the title screen, VSync on, cap 120: 65.5 ms per

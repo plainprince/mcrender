@@ -60,12 +60,28 @@ pub struct PresentWorker {
     in_flight: usize,
 }
 
+/// A surface on its way to the presenter thread.
+///
+/// `softbuffer::Surface` is not `Send` because of the windowing handles it
+/// carries, but this one is built before the thread starts and is only touched
+/// by that thread afterwards. softbuffer's Core Graphics backend is written for
+/// exactly that split: the surface has to be created on the main thread, and
+/// `present` sets the layer's contents inside a `CATransaction` so it can run
+/// on another thread (`SendCALayer` in softbuffer).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct SurfaceHandoff(SoftSurface);
+
+// SAFETY: exactly one owner; it is handed to the presenter thread once, before
+// that thread uses it, and never crosses threads again.
+unsafe impl Send for SurfaceHandoff {}
+
 impl PresentWorker {
     /// Start the worker and wait for it to own a working surface. Creating it
     /// on the worker thread keeps every softbuffer object on the thread that
-    /// uses it; a display server that refuses the surface still fails backend
-    /// creation here, so `Renderer` can fall back instead of opening a window
-    /// that never updates.
+    /// uses it, except where the platform demands the main thread (see
+    /// [`prebuild`]); a display server that refuses the surface still fails
+    /// backend creation here, so `Renderer` can fall back instead of opening a
+    /// window that never updates.
     pub fn new(window: Arc<Window>, width: u32, height: u32) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot {
@@ -78,9 +94,10 @@ impl PresentWorker {
         let (recycle_tx, recycled) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let worker = shared.clone();
+        let prebuilt = prebuild(&window)?;
         let handle = thread::Builder::new()
             .name("present".to_owned())
-            .spawn(move || run(window, width, height, worker, recycle_tx, ready_tx))
+            .spawn(move || run(window, width, height, worker, recycle_tx, ready_tx, prebuilt))
             .map_err(|err| format!("present thread: {err}"))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -193,6 +210,30 @@ impl Drop for PresentWorker {
     }
 }
 
+/// Build the surface on the calling thread.
+fn create_surface(window: &Arc<Window>) -> Result<SoftSurface, String> {
+    let context = Context::new(window.clone()).map_err(|err| format!("present context: {err}"))?;
+    Surface::new(&context, window.clone()).map_err(|err| format!("present surface: {err}"))
+}
+
+/// Create the surface before the presenter thread starts when the platform
+/// insists on it. macOS's Core Graphics backend takes the window's `NSView`
+/// when the surface is built, and AppKit only allows that from the main thread
+/// ("can only access Core Graphics handles from the main thread" otherwise).
+/// Blocking the main thread for the moment that takes is harmless: the window
+/// stays open and the presenter thread only inherits a finished surface.
+fn prebuild(window: &Arc<Window>) -> Result<Option<SurfaceHandoff>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Some(SurfaceHandoff(create_surface(window)?)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(None)
+    }
+}
+
 fn run(
     window: Arc<Window>,
     width: u32,
@@ -200,20 +241,17 @@ fn run(
     shared: Arc<Shared>,
     recycled: mpsc::Sender<Vec<u32>>,
     ready: mpsc::Sender<Result<(), String>>,
+    prebuilt: Option<SurfaceHandoff>,
 ) {
-    let context = match Context::new(window.clone()) {
-        Ok(context) => context,
-        Err(err) => {
-            let _ = ready.send(Err(format!("present context: {err}")));
-            return;
-        }
-    };
-    let mut surface = match Surface::new(&context, window.clone()) {
-        Ok(surface) => surface,
-        Err(err) => {
-            let _ = ready.send(Err(format!("present surface: {err}")));
-            return;
-        }
+    let mut surface = match prebuilt {
+        Some(SurfaceHandoff(surface)) => surface,
+        None => match create_surface(&window) {
+            Ok(surface) => surface,
+            Err(err) => {
+                let _ = ready.send(Err(err));
+                return;
+            }
+        },
     };
     let mut size = (width.max(1), height.max(1));
     resize(&mut surface, size);
