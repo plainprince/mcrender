@@ -399,6 +399,30 @@ struct Resolved {
     font: Font,
 }
 
+/// Resolve `lang/<code>.json` through the applied pack stack, exactly like a
+/// texture, so a pack can retranslate the game, tooltips included. Only the
+/// two locales the manager keeps (the selected one and `en_us`) are read; the
+/// rest of the 145 files stay on disk as before.
+fn load_pack_strings(textures: &TextureManager, lang: &mut LanguageManager) {
+    let mut codes = vec![lang.current().to_owned()];
+    if codes[0] != "en_us" {
+        codes.push("en_us".to_owned());
+    }
+    for code in codes {
+        let path = format!("lang/{code}.json");
+        let strings = textures.bytes(&path).and_then(|bytes| {
+            match crate::assets::lang::parse_bytes(&bytes) {
+                Ok(strings) => Some(strings),
+                Err(err) => {
+                    eprintln!("[lang] {path}: {err}");
+                    None
+                }
+            }
+        });
+        lang.set_strings(&code, strings);
+    }
+}
+
 impl Assets {
     pub fn load(root: &Path) -> Result<Self, String> {
         let vanilla = Pack::vanilla(&root.join("assets/minecraft"));
@@ -523,8 +547,10 @@ impl Assets {
         self.generation = self.generation.wrapping_add(1);
         self.font = resolved.font;
         // A pack may override `sounds.json`, so the registry follows the
-        // textures through the same reload.
+        // textures through the same reload, and its language files follow the
+        // same stack as everything else.
         self.sounds = load_sounds(&self.textures);
+        self.load_pack_language();
         Ok(())
     }
 
@@ -582,6 +608,30 @@ impl Assets {
 
     pub fn text(&self, key: &str) -> String {
         self.lang.text(key)
+    }
+
+    /// A string not every language file carries (tooltips). The applied packs
+    /// are part of the lookup, so a pack can add, retranslate or drop one;
+    /// `None` means nothing translates the key.
+    pub fn tooltip(&self, key: &str) -> Option<String> {
+        self.lang.text_opt(key)
+    }
+
+    /// Switch the language and re-resolve its file through the pack stack, so
+    /// a pack's translation of the new locale is used instead of the vanilla
+    /// file parsed at startup.
+    pub fn set_language(&mut self, code: &str) -> bool {
+        if !self.lang.set_locale(code) {
+            return false;
+        }
+        self.load_pack_language();
+        true
+    }
+
+    /// Language files are resources too, so they follow the same stack as the
+    /// textures (see [`load_pack_strings`]).
+    fn load_pack_language(&mut self) {
+        load_pack_strings(&self.textures, &mut self.lang);
     }
 
     pub fn text_args(&self, key: &str, args: &[&str]) -> String {

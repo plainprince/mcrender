@@ -239,9 +239,11 @@ disabledBackends:     # comma-separated backends that failed to start
   the same time to cross, only at a constant speed. The label is clipped to
   its 2 px inset, not to the whole widget, so it is cut at the same edge
   vanilla uses instead of reaching the sprite's border.
-* Hovering an option that 26.3 gives a tooltip (the Accessibility rows, Music
-  & Sounds' captions, directional audio, frequency and toast rows, and the
-  Video Settings backend cycle) draws the game's own `tooltip/background` and
+* Hovering a control that 26.3 gives a tooltip (the Accessibility rows, Music
+  & Sounds' captions, directional audio, frequency and toast rows, the Video
+  Settings backend cycle, the title screen's friends/language/accessibility
+  icon buttons, and Create New World's game mode, locked difficulty and
+  commands rows) draws the game's own `tooltip/background` and
   `tooltip/frame` nine-slices: `TooltipRenderUtil`'s 3 px padding inside the
   9 px border, 10 px per line and a 12 px cursor offset. Placement follows
   `MenuTooltipPositioner`, so the box hangs just below the hovered widget and
@@ -249,6 +251,10 @@ disabledBackends:     # comma-separated backends that failed to start
   `Tooltip.splitTooltip`'s 170 px, and the finished box is then shifted until
   it lies fully inside the GUI; vanilla's own positioner only keeps the text
   origin in range, which let a tooltip near the top or left edge hang off it.
+  The strings are the language files' `<option key>.tooltip` entries, resolved
+  through the applied pack stack like every other resource, so a pack can add a
+  tooltip to any row or retranslate an existing one, and a row no language file
+  translates shows none instead of its raw key.
 * Keyboard traversal uses `Tab` / `Shift+Tab`; arrows never move focus.
   `Enter` / `Space` activate the highlighted control, or the first control on
   the screen when nothing has been used yet. When the last-used widget is a

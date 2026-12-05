@@ -1774,7 +1774,7 @@ impl App {
                     return;
                 };
                 let code = language.code.clone();
-                if self.assets_mut().lang.set_locale(&code) {
+                if self.assets_mut().set_language(&code) {
                     self.settings.language = code;
                     self.save_settings();
                 }

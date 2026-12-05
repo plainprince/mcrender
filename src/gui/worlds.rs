@@ -543,6 +543,26 @@ pub fn create_world_widgets(assets: &Assets, ui: Ui, state: &CreateWorldState) -
                     CREATE_CHEATS_ID,
                 );
             }
+            // `WorldOptionsScreen`: the game mode cycle explains itself, and
+            // the two cycles Hardcore locks explain why they cannot change.
+            if let Some(text) = assets.tooltip("options.worldOptions.game_mode.tooltip") {
+                widgets.tooltip(CREATE_GAME_MODE_ID, text);
+            }
+            if hardcore {
+                if let Some(text) =
+                    assets.tooltip("options.worldOptions.difficulty.disabled.hardcore.tooltip")
+                {
+                    widgets.tooltip(CREATE_DIFFICULTY_ID, text);
+                }
+            }
+            let commands = if hardcore {
+                "options.worldOptions.allow_commands.disabled.tooltip"
+            } else {
+                "options.worldOptions.allow_commands.tooltip"
+            };
+            if let Some(text) = assets.tooltip(commands) {
+                widgets.tooltip(CREATE_CHEATS_ID, text);
+            }
         }
         1 => {
             // World tab: 310 px grid, two 150 px columns 10 px apart. The
@@ -965,6 +985,7 @@ pub fn render_create_world(
         }
     }
     widgets.render(&mut painter, assets, mouse, focused);
+    widgets.render_tooltip(&mut painter, assets, mouse, ui);
 }
 
 pub fn click_create_world(

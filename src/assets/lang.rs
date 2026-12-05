@@ -143,6 +143,22 @@ impl LanguageManager {
         self.raw(key).unwrap_or(key).to_owned()
     }
 
+    /// The translated string, or `None` when no loaded language file has the
+    /// key. Optional strings (tooltips) use this instead of [`Self::text`], so
+    /// an untranslated key is never drawn as its own name.
+    pub fn text_opt(&self, key: &str) -> Option<String> {
+        self.raw(key).map(str::to_owned)
+    }
+
+    /// Replace the strings for `code` with the file the applied pack stack
+    /// resolved. `None` keeps whatever is loaded, so a pack cannot blank a
+    /// locale by shipping a broken file (`parse_bytes` already reported it).
+    pub fn set_strings(&mut self, code: &str, strings: Option<HashMap<String, String>>) {
+        if let Some(strings) = strings {
+            self.translations.insert(code.to_owned(), strings);
+        }
+    }
+
     pub fn format(&self, key: &str, args: &[&str]) -> String {
         format_args(self.raw(key).unwrap_or(key), args)
     }
@@ -180,8 +196,14 @@ fn current_english(key: &str) -> Option<&'static str> {
 }
 
 fn parse_file(path: &Path) -> Result<HashMap<String, String>, String> {
-    let raw = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|err| format!("{}: {err}", path.display()))
+    let raw = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    parse_bytes(&raw).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// Parse a language file's bytes. Resource-pack files are read through the
+/// pack stack, so the startup loader and the pack reload share this.
+pub fn parse_bytes(raw: &[u8]) -> Result<HashMap<String, String>, serde_json::Error> {
+    serde_json::from_slice(raw)
 }
 
 /// Value of a top-level `"key": "string"` pair, without parsing the whole
@@ -273,7 +295,108 @@ pub fn format_args(template: &str, args: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_args;
+    use super::{format_args, LanguageManager};
+    use std::collections::HashMap;
+
+    fn manager(strings: &[(&str, &str)]) -> LanguageManager {
+        let map: HashMap<String, String> = strings
+            .iter()
+            .map(|(key, text)| ((*key).to_owned(), (*text).to_owned()))
+            .collect();
+        LanguageManager {
+            files: HashMap::new(),
+            translations: HashMap::from([("en_us".to_owned(), map)]),
+            current: "en_us".to_owned(),
+            languages: Vec::new(),
+        }
+    }
+
+    /// Tooltips ask for a string that may simply not exist; they must not get
+    /// the key back, unlike the mandatory UI strings `text` serves.
+    #[test]
+    fn optional_strings_are_missing_instead_of_returning_their_key() {
+        let manager = manager(&[("options.graphicsApi.tooltip", "Which API")]);
+        assert_eq!(
+            manager.text_opt("options.graphicsApi.tooltip").as_deref(),
+            Some("Which API")
+        );
+        assert_eq!(manager.text_opt("options.fov.tooltip"), None);
+        assert_eq!(manager.text("options.fov.tooltip"), "options.fov.tooltip");
+    }
+
+    /// A pack's language file replaces the vanilla one for that locale, so it
+    /// can retranslate an existing tooltip and add one for a row vanilla left
+    /// silent.
+    #[test]
+    fn pack_strings_replace_the_loaded_file() {
+        let mut manager = manager(&[("options.graphicsApi.tooltip", "vanilla")]);
+        manager.set_strings(
+            "en_us",
+            Some(HashMap::from([
+                ("options.graphicsApi.tooltip".to_owned(), "pack".to_owned()),
+                ("options.fov.tooltip".to_owned(), "pack only".to_owned()),
+            ])),
+        );
+        assert_eq!(
+            manager.text_opt("options.graphicsApi.tooltip").as_deref(),
+            Some("pack")
+        );
+        assert_eq!(
+            manager.text_opt("options.fov.tooltip").as_deref(),
+            Some("pack only")
+        );
+        // A missing or broken pack file leaves the loaded locale alone.
+        manager.set_strings("en_us", None);
+        assert_eq!(
+            manager.text_opt("options.graphicsApi.tooltip").as_deref(),
+            Some("pack")
+        );
+    }
+
+    /// The whole path a tooltip takes: `lang/<code>.json` from the applied pack
+    /// stack, over the vanilla file on disk.
+    #[test]
+    fn pack_language_files_resolve_through_the_pack_stack() {
+        use crate::assets::pack::Pack;
+        use crate::assets::texture::TextureManager;
+
+        let dir = std::env::temp_dir().join("mcrender-lang-pack-test");
+        let minecraft = dir.join("assets/minecraft");
+        std::fs::create_dir_all(minecraft.join("lang")).unwrap();
+        std::fs::write(
+            minecraft.join("lang/en_us.json"),
+            r#"{"gui.done":"Done","options.graphicsApi.tooltip":"vanilla"}"#,
+        )
+        .unwrap();
+        let pack_lang = dir.join("pack/assets/minecraft/lang");
+        std::fs::create_dir_all(&pack_lang).unwrap();
+        std::fs::write(
+            pack_lang.join("en_us.json"),
+            r#"{"gui.done":"Done","options.graphicsApi.tooltip":"pack","options.fov.tooltip":"pack only"}"#,
+        )
+        .unwrap();
+
+        let vanilla = Pack::vanilla(&minecraft);
+        let textures = TextureManager::new(vanilla.clone());
+        textures.set_packs(vec![
+            vanilla,
+            Pack::directory(&dir.join("pack")).unwrap(),
+        ]);
+        let mut manager = LanguageManager::load(&dir).unwrap();
+        crate::assets::load_pack_strings(&textures, &mut manager);
+
+        assert_eq!(
+            manager.text_opt("options.graphicsApi.tooltip").as_deref(),
+            Some("pack")
+        );
+        // A row vanilla leaves without a tooltip gains one from the pack.
+        assert_eq!(
+            manager.text_opt("options.fov.tooltip").as_deref(),
+            Some("pack only")
+        );
+        // And the rest of the file still resolves as before.
+        assert_eq!(manager.text_opt("gui.done").as_deref(), Some("Done"));
+    }
 
     #[test]
     fn language_metadata_is_read_without_parsing_the_file() {

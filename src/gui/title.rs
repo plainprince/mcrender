@@ -354,6 +354,28 @@ impl TitleScreen {
                     focused(Action::Accessibility),
                 ),
             );
+            // `FriendsButton` and `CommonButtons` give the three icon buttons a
+            // tooltip in 26.3; drawn last so the box sits above the buttons.
+            for (rect, key) in [
+                (layout.friends, "gui.friends.open.tooltip"),
+                (layout.language, "options.language.tooltip"),
+                (layout.accessibility, "options.accessibility.tooltip"),
+            ] {
+                let Some(text) = assets.tooltip(key) else {
+                    continue;
+                };
+                if !rect.contains(mouse.0, mouse.1) {
+                    continue;
+                }
+                let placed = crate::gui::tooltip::layout(
+                    &assets.font,
+                    &text,
+                    (ui.width, ui.height),
+                    mouse,
+                    rect,
+                );
+                crate::gui::tooltip::draw(&mut painter, assets, &placed);
+            }
         }
     }
 

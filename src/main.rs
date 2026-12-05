@@ -320,8 +320,8 @@ pub(crate) fn load_game(
     time: f64,
 ) -> Result<(Assets, TitleScreen), String> {
     let mut assets = Assets::load(root)?;
-    if !assets.lang.set_locale(&settings.language) {
-        let _ = assets.lang.set_locale("en_us");
+    if !assets.set_language(&settings.language) {
+        let _ = assets.set_language("en_us");
         settings.language = "en_us".to_owned();
     }
     // First launch: `options.txt` does not exist yet, so every pack already

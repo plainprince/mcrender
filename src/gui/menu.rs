@@ -796,24 +796,25 @@ pub fn sound_widgets(assets: &Assets, ui: Ui, settings: &Settings, state: &Sound
         assets.text(settings.music_toast.key()),
         SOUND_TOAST_ID,
     );
-    widgets.tooltip(
-        SOUND_SUBTITLES_ID,
-        assets.text("options.showSubtitles.tooltip"),
-    );
-    widgets.tooltip(
-        SOUND_DIRECTIONAL_ID,
-        assets.text(if settings.directional_audio {
-            "options.directionalAudio.on.tooltip"
-        } else {
-            "options.directionalAudio.off.tooltip"
-        }),
-    );
-    widgets.tooltip(
-        SOUND_FREQUENCY_ID,
-        assets.text("options.music_frequency.tooltip"),
-    );
-    let toast_tooltip = format!("{}.tooltip", settings.music_toast.key());
-    widgets.tooltip(SOUND_TOAST_ID, assets.text(&toast_tooltip));
+    // The strings come from the language files, so a pack can retranslate a
+    // row; a row nothing translates carries no tooltip at all.
+    if let Some(text) = option_tooltip(assets, "options.showSubtitles") {
+        widgets.tooltip(SOUND_SUBTITLES_ID, text);
+    }
+    let directional = if settings.directional_audio {
+        "options.directionalAudio.on.tooltip"
+    } else {
+        "options.directionalAudio.off.tooltip"
+    };
+    if let Some(text) = assets.tooltip(directional) {
+        widgets.tooltip(SOUND_DIRECTIONAL_ID, text);
+    }
+    if let Some(text) = option_tooltip(assets, "options.music_frequency") {
+        widgets.tooltip(SOUND_FREQUENCY_ID, text);
+    }
+    if let Some(text) = assets.tooltip(&format!("{}.tooltip", settings.music_toast.key())) {
+        widgets.tooltip(SOUND_TOAST_ID, text);
+    }
     widgets.button(sound_done(ui), assets.text("gui.done"), DONE_ID);
     widgets
 }
@@ -1284,7 +1285,9 @@ pub fn video_widgets(assets: &Assets, ui: Ui, settings: &Settings, tab: usize) -
         DONE_ID,
     );
     // The Graphics tab's backend cycle is this renderer's graphics API choice.
-    widgets.tooltip(20, assets.text("options.graphicsApi.tooltip"));
+    if let Some(text) = assets.tooltip("options.graphicsApi.tooltip") {
+        widgets.tooltip(20, text);
+    }
     widgets
 }
 
@@ -1697,47 +1700,21 @@ fn access_placeholder_key(id: u32) -> Option<&'static str> {
     ACCESS_OPTIONS.get(index).map(|(key, _)| *key)
 }
 
-/// The `options.*.tooltip` string vanilla's `Options` attaches to an option,
-/// keyed by the option's own translation key. Options without one in 26.3
-/// (text background, chat opacity and line spacing, ...) stay silent.
-fn access_tooltip(key: &str) -> Option<&'static str> {
-    let tooltip = match key {
-        "options.showSubtitles" => "options.showSubtitles.tooltip",
-        "options.accessibility.high_contrast" => {
-            "options.accessibility.high_contrast.tooltip"
+/// The `<option key>.tooltip` string the language files attach to an option.
+///
+/// Text and presence both come from the loaded translations (the selected
+/// locale, then the English fallback), which includes any resource pack's
+/// `lang/<code>.json`: a pack can add a tooltip to an option that has none or
+/// retranslate an existing one, and an option no file translates stays silent
+/// instead of drawing its own key.
+fn option_tooltip(assets: &Assets, key: &str) -> Option<String> {
+    // Vanilla ships a macOS wording of the same narrator hotkey help.
+    if key == "options.accessibility.narrator_hotkey" && cfg!(target_os = "macos") {
+        if let Some(text) = assets.tooltip("options.accessibility.narrator_hotkey.mac.tooltip") {
+            return Some(text);
         }
-        "options.accessibility.menu_background_blurriness" => {
-            "options.accessibility.menu_background_blurriness.tooltip"
-        }
-        "options.notifications.display_time" => {
-            "options.notifications.display_time.tooltip"
-        }
-        "options.screenEffectScale" => "options.screenEffectScale.tooltip",
-        "options.fovEffectScale" => "options.fovEffectScale.tooltip",
-        "options.darknessEffectScale" => "options.darknessEffectScale.tooltip",
-        "options.damageTiltStrength" => "options.damageTiltStrength.tooltip",
-        "options.glintSpeed" => "options.glintSpeed.tooltip",
-        "options.glintStrength" => "options.glintStrength.tooltip",
-        "options.hideLightningFlashes" => "options.hideLightningFlashes.tooltip",
-        "options.darkMojangStudiosBackgroundColor" => {
-            "options.darkMojangStudiosBackgroundColor.tooltip"
-        }
-        "options.hideSplashTexts" => "options.hideSplashTexts.tooltip",
-        // Vanilla ships a macOS wording of the same hotkey help.
-        "options.accessibility.narrator_hotkey" => {
-            if cfg!(target_os = "macos") {
-                "options.accessibility.narrator_hotkey.mac.tooltip"
-            } else {
-                "options.accessibility.narrator_hotkey.tooltip"
-            }
-        }
-        "options.rotateWithMinecart" => "options.rotateWithMinecart.tooltip",
-        "options.accessibility.high_contrast_block_outline" => {
-            "options.accessibility.high_contrast_block_outline.tooltip"
-        }
-        _ => return None,
-    };
-    Some(tooltip)
+    }
+    assets.tooltip(&format!("{key}.tooltip"))
 }
 
 pub fn accessibility_widgets(assets: &Assets, ui: Ui, settings: &Settings) -> Widgets {
@@ -1780,8 +1757,8 @@ pub fn accessibility_widgets(assets: &Assets, ui: Ui, settings: &Settings) -> Wi
             | AccessControl::HideSplash
             | AccessControl::MonochromeLogo => widgets.button(rect, label, id),
         }
-        if let Some(tooltip) = access_tooltip(key) {
-            widgets.tooltip(id, assets.text(tooltip));
+        if let Some(text) = option_tooltip(assets, key) {
+            widgets.tooltip(id, text);
         }
     }
 
