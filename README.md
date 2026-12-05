@@ -266,13 +266,13 @@ disabledBackends:     # comma-separated backends that failed to start
   everything it holds keep running. Only a changed Graphics choice does this;
   the other video settings are applied without touching the renderer. Nothing
   is relaunched, so a shell running the game keeps its job, its log and any
-  live connections. macOS is the exception: AppKit refuses a second context on
-  a view that already belonged to one ("NSOpenGLContext ... must be called
-  from the main thread"), so there the
-  setting is saved and the binary re-execs itself instead, which is what a
-  manual restart does. If the new backend cannot start, the previous one is
-  recreated so the window keeps drawing and the Video Settings page stays open;
-  a backend that fails at launch is added to `disabledBackends` and disappears
+  live connections. macOS swaps contexts on the live window too: the main
+  thread is busy while the old context is released and the new one is built,
+  but the window stays open, so the page and its settings survive the change.
+  If the new backend cannot start, the previous one is recreated so the window
+  keeps drawing and the Video Settings page stays open; only when macOS ends up
+  with no renderer at all does it re-exec the binary as the last resort. A
+  backend that fails at launch is added to `disabledBackends` and disappears
   from the cycle, so a broken driver cannot lock the renderer out.
 * `--backend` pins a backend for one run (shown in Video Settings but not
   written to `options.txt` until the page is applied).
@@ -866,9 +866,9 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
   present blocks once the layer's three drawables are handed to the window
   server, so with VSync off the loop still settles at the refresh rate (120 on
   a ProMotion display), one frame per refresh, which is all the display can
-  show anyway. macOS switches backends by re-execing the binary,
-  because AppKit will not accept a second context on a view that already had
-  one; that restart path is macOS-only and is likewise unexercised here.
+  show anyway. macOS switches backends in place like the other platforms; both
+  that path and the re-exec it falls back to when no backend can be recreated
+  are macOS-only and unexercised here.
 - A backend disabled after a failed start stays disabled until that entry is
   edited out of `disabledBackends` in `options.txt`; there is no on-screen
   "retry this backend" control yet.

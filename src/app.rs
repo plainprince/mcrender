@@ -125,7 +125,7 @@ impl App {
         }
         if options.backend_explicit {
             // Reflect the pinned backend in Video Settings without persisting it;
-            // choosing a backend there writes the setting and restarts.
+            // choosing a backend there writes the setting and switches in place.
             settings.backend = options.backend.as_key().to_owned();
         }
 
@@ -2217,10 +2217,9 @@ impl App {
     }
 
     /// Copy the staged Video Settings into the live settings. A backend change
-    /// rebuilds the renderer in place, so the window and everything it holds
-    /// keep running; macOS instead re-execs the process (see
-    /// [`Self::relaunch_into`]). Returns false when the switch failed and the
-    /// screen should stay open.
+    /// rebuilds the renderer in place on every platform, so the window and
+    /// everything it holds keep running. Returns false when the switch failed
+    /// and the screen should stay open.
     fn commit_video(&mut self) -> bool {
         let mut pending = self.video.pending.clone();
         pending.gui_scale = pending.gui_scale.max(0);
@@ -2238,22 +2237,22 @@ impl App {
         self.title_mut().set_faces(faces);
 
         if backend_changed {
-            // Apple cannot build a CGL context on a window whose view has
-            // already belonged to another context or API: AppKit rejects it
-            // with "NSOpenGLContext ... must be called from the main thread"
-            // even though the loop is on the main thread, because the view's
-            // layer still belongs to the old context. A fresh process is what
-            // a manual restart does, so restart instead.
-            #[cfg(target_os = "macos")]
-            {
-                if self.relaunch_into(target) {
-                    return false;
-                }
-            }
+            // Apple swaps contexts on the live window too: the main thread is
+            // busy creating the new one, but the window and its view stay
+            // open, so the process, its log and its connections survive.
             if !self.switch_backend(target) {
                 // Keep everything except the backend choice that failed.
                 self.settings.backend = previous.backend;
                 self.save_settings();
+                // The failed switch recreates the previous backend; a window
+                // that ends up with no renderer at all can only recover in a
+                // fresh process.
+                #[cfg(target_os = "macos")]
+                {
+                    if self.renderer.is_none() {
+                        let _ = self.relaunch_into();
+                    }
+                }
                 return false;
             }
         } else if vsync_changed {
@@ -2271,14 +2270,14 @@ impl App {
         true
     }
 
-    /// macOS replacement for [`Self::switch_backend`]: save the staged settings
-    /// and re-exec this binary, which is the only way Apple's driver accepts a
-    /// different context on the window. Returns false only when the new process
-    /// could not be started, so the caller can still try the in-place switch.
+    /// Last resort after an in-place switch on macOS failed and left the window
+    /// without a renderer: save the settings and re-exec this binary so a
+    /// working context is built from scratch. Returns false when the new
+    /// process could not be started.
     #[cfg(target_os = "macos")]
-    fn relaunch_into(&self, target: BackendKind) -> bool {
-        // The caller already staged the new settings; persist them before the
-        // new process reads `options.txt`.
+    fn relaunch_into(&self) -> bool {
+        // The caller already restored the settings that worked before the
+        // failed switch; persist them for the new process.
         self.save_settings();
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
@@ -2301,10 +2300,7 @@ impl App {
             }
             command.arg(arg);
         }
-        println!(
-            "[backend] restarting to use {} (macOS cannot switch a live window)",
-            target.label()
-        );
+        println!("[backend] restarting to recover the renderer");
         match command.spawn() {
             Ok(_) => std::process::exit(0),
             Err(err) => {
@@ -2317,8 +2313,9 @@ impl App {
     /// Replace the renderer without restarting: the old context is dropped
     /// first (two GL contexts cannot share one window), then the requested
     /// backend is created on the existing window. On failure the previous
-    /// backend is recreated so the game keeps rendering. macOS goes through
-    /// [`Self::relaunch_into`] instead, where this cannot work.
+    /// backend is recreated so the game keeps rendering. macOS uses this path
+    /// as well; only a window left with no renderer falls back to
+    /// [`Self::relaunch_into`].
     fn switch_backend(&mut self, kind: BackendKind) -> bool {
         if kind == self.backend && self.renderer.is_some() {
             return true;
