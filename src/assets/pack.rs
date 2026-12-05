@@ -48,6 +48,9 @@ pub struct Pack {
     /// True when `pack.mcmeta` is missing or unreadable, which is what vanilla
     /// paints the red warning bar for.
     pub incompatible: bool,
+    /// One of the game's own packs (`PackSource.BUILTIN`): the list decorates
+    /// their description with the source name, "... (built-in)".
+    pub builtin: bool,
     source: Source,
 }
 
@@ -74,6 +77,7 @@ impl Pack {
             description_key: Some("resourcePack.vanilla.description"),
             icon: None,
             incompatible: false,
+            builtin: true,
             source: Source::Directory {
                 root: root.to_path_buf(),
                 assets: root.to_path_buf(),
@@ -99,6 +103,7 @@ impl Pack {
             description_key: None,
             icon: None,
             incompatible: false,
+            builtin: true,
             source: Source::Directory {
                 assets: root.join("assets/minecraft"),
                 root,
@@ -120,6 +125,7 @@ impl Pack {
             description_key: None,
             icon: None,
             incompatible: false,
+            builtin: false,
             source: Source::Directory {
                 root: path.to_path_buf(),
                 assets: path.join("assets/minecraft"),
@@ -142,6 +148,7 @@ impl Pack {
             description_key: None,
             icon: None,
             incompatible: false,
+            builtin: false,
             source: Source::Zip {
                 archive: Mutex::new(archive),
             },
@@ -150,7 +157,7 @@ impl Pack {
     }
 
     /// Bytes of a resource path such as
-    /// `assets/minecraft/textures/gui/widgets.png`.
+    /// `assets/minecraft/textures/gui/sprites/widget/button.png`.
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         match &self.source {
             Source::Directory { assets, .. } => {
@@ -188,8 +195,14 @@ impl Pack {
         }
         // `pack_format` is a hint, not a gate: a pack written for a nearby
         // version still applies here, and only a pack with no readable
-        // metadata is reported as broken.
-        self.incompatible = pack.get("pack_format").and_then(|value| value.as_i64()).is_none();
+        // metadata is reported as broken. 26.3's own packs declare a
+        // `min_format`/`max_format` range (or `supported_formats`) and no
+        // `pack_format` at all, so those count as metadata too.
+        let format = pack.get("pack_format").and_then(|value| value.as_i64());
+        let range = pack.get("min_format").is_some()
+            || pack.get("max_format").is_some()
+            || pack.get("supported_formats").is_some();
+        self.incompatible = format.is_none() && !range;
     }
 
     fn load_icon(&mut self) {
@@ -387,13 +400,14 @@ impl Packs {
         self.applied.retain(|applied| applied != id);
     }
 
-    /// Whether the pack can move toward the end of the stack (down its list),
-    /// like vanilla's `canMoveTowardEnd`: its neighbour must not be pinned.
+    /// Whether the pack can move toward the end of the stack (down its list).
+    /// The default pack is reorderable like any other; only turning it off is
+    /// impossible.
     pub fn can_shift_down(&self, id: &str) -> bool {
         self.applied
             .iter()
             .position(|applied| applied == id)
-            .is_some_and(|index| index > 0 && self.applied[index - 1] != VANILLA_ID)
+            .is_some_and(|index| index > 0)
     }
 
     /// Whether the pack can move toward the start of the stack (up its list).
@@ -401,9 +415,7 @@ impl Packs {
         self.applied
             .iter()
             .position(|applied| applied == id)
-            .is_some_and(|index| {
-                index + 1 < self.applied.len() && self.applied[index + 1] != VANILLA_ID
-            })
+            .is_some_and(|index| index + 1 < self.applied.len())
     }
 
     /// Whether the pack can be turned off: every applied pack except the
@@ -413,8 +425,9 @@ impl Packs {
     }
 
     /// Move an applied pack one slot toward the top of the stack (higher
-    /// priority) or the bottom. The default pack can move too, so packs can
-    /// sit below it, but nothing else may cross it.
+    /// priority) or the bottom. Every applied pack moves, the default one
+    /// included: its art loses to the packs above it and wins over the packs
+    /// below it, exactly like vanilla's single ordered list.
     pub fn shift(&mut self, id: &str, up: bool) {
         let Some(index) = self.applied.iter().position(|applied| applied == id) else {
             return;
@@ -427,9 +440,6 @@ impl Packs {
             index - 1
         };
         if target >= self.applied.len() {
-            return;
-        }
-        if id != VANILLA_ID && self.applied[target] == VANILLA_ID {
             return;
         }
         self.applied.swap(index, target);
@@ -550,7 +560,7 @@ mod tests {
         file.start_file("pack.mcmeta", options).unwrap();
         file.write_all(br#"{"pack":{"pack_format":15,"description":"Fresh"}}"#)
             .unwrap();
-        file.start_file("assets/minecraft/textures/gui/widgets.png", options)
+        file.start_file("assets/minecraft/textures/gui/sprites/widget/button.png", options)
             .unwrap();
         file.write_all(b"not a real png").unwrap();
         file.finish().unwrap();
@@ -572,7 +582,7 @@ mod tests {
             assert_eq!(pack.description, "Fresh");
             assert!(!pack.incompatible);
             assert!(pack
-                .read("assets/minecraft/textures/gui/widgets.png")
+                .read("assets/minecraft/textures/gui/sprites/widget/button.png")
                 .is_some_and(|bytes| bytes == b"not a real png"));
             assert!(pack
                 .read("assets/minecraft/textures/gui/missing.png")
@@ -633,24 +643,33 @@ mod tests {
             list.applied,
             vec![VANILLA_ID.to_owned(), "b".to_owned(), "a".to_owned()]
         );
-        // A pack cannot cross the default one, but the default pack itself
-        // can move up, which is how packs end up below it.
         list.shift("a", false);
         assert_eq!(
             list.applied,
             vec![VANILLA_ID.to_owned(), "a".to_owned(), "b".to_owned()]
         );
+        // The default pack reorders like any other: it may lose priority to the
+        // packs it sits below and win over the ones it sits above. Only turning
+        // it off is impossible.
+        assert!(list.can_shift_up(VANILLA_ID));
+        assert!(!list.can_shift_down(VANILLA_ID));
         list.shift(VANILLA_ID, true);
         assert_eq!(
             list.applied,
             vec!["a".to_owned(), VANILLA_ID.to_owned(), "b".to_owned()]
         );
-        assert!(!list.can_shift_up("b"));
         assert!(list.can_shift_down(VANILLA_ID));
+        list.shift(VANILLA_ID, false);
+        assert_eq!(
+            list.applied,
+            vec![VANILLA_ID.to_owned(), "a".to_owned(), "b".to_owned()]
+        );
+        assert!(!list.can_shift_up("b"));
+        assert!(!list.can_shift_down(VANILLA_ID));
         list.disable("b");
         assert_eq!(
             list.applied,
-            vec!["a".to_owned(), VANILLA_ID.to_owned()]
+            vec![VANILLA_ID.to_owned(), "a".to_owned()]
         );
         list.disable(VANILLA_ID);
         assert!(list.is_applied(VANILLA_ID));

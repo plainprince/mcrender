@@ -1,0 +1,262 @@
+{
+  "_comment": "Coordinates are GUI pixels at the pinned GUI scale (`scale`). `w`/`h` are the GUI size; + - * / and parentheses are allowed. Vanilla is driven with XTest clicks/moves/keys and captured with its own F2 key; mcrender is rendered with --screen/--cursor at the same framebuffer size. `strict` scenarios gate the test with the thresholds of their mask section. Coordinates are vanilla 26.3's; update them when the version moves.",
+  "width": 854,
+  "height": 480,
+  "scale": 2,
+  "panorama": "26.3",
+  "scenarios": [
+    {
+      "name": "title",
+      "masks": "title",
+      "strict": true
+    },
+    {
+      "name": "title-hover-singleplayer",
+      "masks": "title",
+      "strict": true,
+      "steps": [
+        {
+          "move": [
+            "w/2",
+            "h/4+58"
+          ]
+        }
+      ],
+      "mcrender": {
+        "cursor": [
+          "w/2",
+          "h/4+58"
+        ]
+      }
+    },
+    {
+      "name": "title-hover-options",
+      "masks": "title",
+      "strict": true,
+      "why": "26.3 puts a row of three icon buttons under Realms and Options/Quit at h/4+48+96; hover the button on each side's layout.",
+      "steps": [
+        {
+          "move": [
+            "w/2-51",
+            "h/4+154"
+          ]
+        }
+      ],
+      "mcrender": {
+        "cursor": [
+          "w/2-51",
+          "h/4+154"
+        ]
+      }
+    },
+    {
+      "name": "options-accessibility",
+      "masks": "screen",
+      "strict": false,
+      "why": "26.3's title icon row opens Accessibility directly; the page is its two-column 150 px grid.",
+      "steps": [
+        {
+          "click": [
+            "w/2+24",
+            "h/4+130"
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "accessibility"
+      }
+    },
+    {
+      "name": "options",
+      "masks": "screen",
+      "strict": false,
+      "why": "26.3 draws the tabbed 1.21+ Options screen (Game/Music/Video tabs), this renderer the 1.20.1 grid; measured to keep the screen honest while the layout gap is known.",
+      "steps": [
+        {
+          "click": [
+            "w/2-51",
+            "h/4+154"
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "options"
+      }
+    },
+    {
+      "name": "options-music",
+      "masks": "screen",
+      "strict": false,
+      "why": "26.3 grid: row 0 right cell opens Music & Sounds.",
+      "steps": [
+        {
+          "click": [
+            "w/2-51",
+            "h/4+154"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2+78",
+            102
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "sound"
+      }
+    },
+    {
+      "name": "options-language",
+      "masks": "screen",
+      "strict": false,
+      "why": "26.3 grid: row 2 left cell opens Language.",
+      "steps": [
+        {
+          "click": [
+            "w/2-51",
+            "h/4+154"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2-80",
+            150
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "language"
+      }
+    },
+    {
+      "name": "singleplayer",
+      "masks": "screen",
+      "strict": false,
+      "why": "With no worlds saved, 26.3's Singleplayer opens Create World directly, so both sides now show a create-world form (Game/World/More tabs on vanilla, Game/World/Drops here).",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "createworld"
+      }
+    },
+    {
+      "name": "multiplayer",
+      "masks": "screen",
+      "strict": false,
+      "why": "Server-list layout drift between 1.20.1 and 26.3, plus the offline-account notice on vanilla's side.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+82"
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "multiplayer"
+      }
+    },
+    {
+      "name": "options-resourcepacks",
+      "masks": "screen",
+      "strict": false,
+      "why": "26.3 grid: row 3 left cell opens Resource Packs.",
+      "steps": [
+        {
+          "click": [
+            "w/2-51",
+            "h/4+154"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2-80",
+            174
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "resourcepack"
+      }
+    },
+    {
+      "name": "screen-accessibility",
+      "render_only": true,
+      "masks": "screen",
+      "strict": false,
+      "why": "render-only smoke: mcrender's Accessibility screen at the captured size.",
+      "mcrender": {
+        "screen": "accessibility"
+      }
+    },
+    {
+      "name": "screen-video",
+      "render_only": true,
+      "masks": "screen",
+      "strict": false,
+      "why": "render-only smoke: mcrender's Video Settings screen.",
+      "mcrender": {
+        "screen": "video"
+      }
+    },
+    {
+      "name": "screen-language",
+      "render_only": true,
+      "masks": "screen",
+      "strict": false,
+      "why": "render-only smoke: mcrender's Language screen.",
+      "mcrender": {
+        "screen": "language"
+      }
+    },
+    {
+      "name": "screen-resourcepacks",
+      "render_only": true,
+      "masks": "screen",
+      "strict": false,
+      "why": "render-only smoke: mcrender's Resource Packs screen.",
+      "mcrender": {
+        "screen": "resourcepack"
+      }
+    },
+    {
+      "name": "screen-sound",
+      "render_only": true,
+      "masks": "screen",
+      "strict": false,
+      "why": "render-only smoke: mcrender's Music & Sounds screen.",
+      "mcrender": {
+        "screen": "sound"
+      }
+    },
+    {
+      "name": "screen-multiplayer",
+      "render_only": true,
+      "masks": "screen",
+      "strict": false,
+      "why": "render-only smoke: mcrender's Multiplayer screen.",
+      "mcrender": {
+        "screen": "multiplayer"
+      }
+    }
+  ]
+}

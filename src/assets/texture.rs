@@ -58,14 +58,15 @@ impl TextureManager {
         })
     }
 
-    /// True when a pack above the built-in one provides `path`. The built-in
-    /// pack is the lowest priority entry, so `skip(1)` is every override.
+    /// True when an installed pack above the built-in one provides `path`.
+    /// The built-in pack is not always the stack's first entry — the default
+    /// pack is reorderable — so it is skipped by id instead of by index.
     pub fn has_override(&self, path: &str) -> bool {
         let resource = format!("{ROOT}{path}");
         let packs = self.packs.read().expect("pack stack lock");
         packs
             .iter()
-            .skip(1)
+            .filter(|pack| pack.id != crate::assets::pack::VANILLA_ID)
             .any(|pack| pack.read(&resource).is_some())
     }
 

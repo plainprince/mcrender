@@ -154,6 +154,15 @@ impl Options {
                         "resourcepack" | "resourcepacks" | "packs" => {
                             gui::menu::ScreenId::ResourcePack
                         }
+                        "singleplayer" | "selectworld" => {
+                            gui::menu::ScreenId::Singleplayer
+                        }
+                        "multiplayer" | "servers" => gui::menu::ScreenId::Multiplayer,
+                        "warning" | "safety" => gui::menu::ScreenId::MultiplayerWarning,
+                        "realms" | "missing" => gui::menu::ScreenId::Missing,
+                        "createworld" | "worldcreate" => {
+                            gui::menu::ScreenId::CreateWorld
+                        }
                         other => return Err(format!("unknown screen `{other}`")),
                     })
                 }
@@ -185,7 +194,7 @@ fn print_help() {
          \x20   --sound NAME        auto | openal | alsa | null (UI sounds and menu music)\n\
          \x20   --capture PATH      grab one window frame (OpenGL backends) then exit\n\
          \x20   --debug             overlay FPS, frame time and a frame-time chart\n\
-         \x20   --screen NAME       open options | sound | video | language | accessibility | resourcepack | mcrender\n\
+         \x20   --screen NAME       open a menu: options | sound | video | language | accessibility | resourcepack | mcrender | singleplayer | multiplayer | warning | createworld\n\
          \x20   --bench SECONDS     measure frame times for a while, print stats, exit\n\
          \x20   --assets DIR        project root containing assets/ (default: crate root)\n\
          \x20   --help              show this help\n\n\
@@ -249,38 +258,51 @@ fn run() -> Result<(), String> {
     )?;
 
     if let Some(path) = options.screenshot.clone() {
-        let ui = Ui::new(options.width, options.height, settings.gui_scale);
-        let mut frame = Frame::new(options.width, options.height, ui.scale);
-        title.render(
-            &mut frame,
-            &assets,
-            ui,
-            options.cursor,
-            settings.fov as f32,
+        let width = options.width;
+        let height = options.height;
+        let ui = Ui::new(width, height, settings.gui_scale);
+        let splash_line = title.splash().to_owned();
+        let layout = gui::title::Layout::new(ui, &assets);
+        let buttons = format!(
+            "buttons: singleplayer {:?}, multiplayer {:?}, realms {:?}, options {:?}, quit {:?}",
+            layout.singleplayer, layout.multiplayer, layout.realms, layout.options, layout.quit
         );
         let backend = if options.backend_explicit {
             options.backend
         } else {
             settings.backend_kind()
         };
+        // Menus come from the interactive renderer, so `--screen` captures the
+        // menu it names instead of silently drawing the title screen.
+        let frame = if options.screen.is_some() {
+            app::render_still(assets, title, options, settings, settings_path, accounts)?
+        } else {
+            let mut frame = Frame::new(width, height, ui.scale);
+            title.render(
+                &mut frame,
+                &assets,
+                ui,
+                options.cursor,
+                gui::panorama::DEFAULT_FOV_DEGREES,
+                !settings.hide_splash,
+                settings.monochrome_logo,
+            );
+            frame
+        };
         let pixels = render_pixels(&frame, backend)?;
         canvas::save_pixels_png(&path, frame.width, frame.height, &pixels)?;
 
-        let layout = gui::title::Layout::new(ui, &assets);
         println!(
             "wrote {} ({}x{}, GUI scale {} -> {}x{} GUI px)",
             path.display(),
-            options.width,
-            options.height,
+            width,
+            height,
             ui.scale,
             ui.width,
             ui.height
         );
-        println!("splash: {}", title.splash());
-        println!(
-            "buttons: singleplayer {:?}, multiplayer {:?}, realms {:?}, options {:?}, quit {:?}",
-            layout.singleplayer, layout.multiplayer, layout.realms, layout.options, layout.quit
-        );
+        println!("splash: {splash_line}");
+        println!("{buttons}");
         return Ok(());
     }
 

@@ -1,12 +1,11 @@
 //! Backend selection and presentation dispatch.
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use softbuffer::{Context, Surface};
 use winit::window::Window;
 
 use crate::gfx::gl_backend::GlSurface;
+use crate::gfx::present::PresentWorker;
 use crate::gfx::software::Software;
 use crate::gfx::wgpu_backend::WgpuSurface;
 use crate::gfx::{auto_order, BackendKind, Frame};
@@ -14,8 +13,11 @@ use crate::gfx::{auto_order, BackendKind, Frame};
 pub enum Renderer {
     Software {
         software: Software,
-        _context: Context<Arc<Window>>,
-        surface: Surface<Arc<Window>, Arc<Window>>,
+        /// Owns the softbuffer surface on its own thread, so a present that
+        /// blocks on the display server never stalls the frame loop.
+        presenter: PresentWorker,
+        capture: Option<Vec<u32>>,
+        capture_armed: bool,
     },
     Wgpu(WgpuSurface),
     Gl(GlSurface),
@@ -76,13 +78,11 @@ impl Renderer {
     }
 
     fn software(window: &Arc<Window>, width: u32, height: u32) -> Result<Self, String> {
-        let context = Context::new(window.clone()).map_err(|err| err.to_string())?;
-        let surface =
-            Surface::new(&context, window.clone()).map_err(|err| err.to_string())?;
         Ok(Self::Software {
             software: Software::new(width, height),
-            _context: context,
-            surface,
+            presenter: PresentWorker::new(window.clone(), width, height)?,
+            capture: None,
+            capture_armed: false,
         })
     }
 
@@ -111,7 +111,8 @@ impl Renderer {
     }
 
     /// Present the last drawn frame, for backends that draw and present in
-    /// separate calls.
+    /// separate calls. The software backend presents on its worker thread, so
+    /// there is nothing to do here.
     pub fn present(&mut self) -> Result<(), String> {
         match self {
             Self::Software { .. } | Self::Wgpu(_) => Ok(()),
@@ -131,15 +132,19 @@ impl Renderer {
     /// read the framebuffer back, which is a stall, so it only does that for
     /// the requested frame.
     pub fn begin_capture(&mut self) {
-        if let Self::Gl(surface) = self {
-            surface.begin_capture();
+        match self {
+            Self::Software { capture_armed, .. } => *capture_armed = true,
+            Self::Wgpu(_) => {}
+            Self::Gl(surface) => surface.begin_capture(),
         }
     }
 
     /// Grab the last presented frame, when the backend can read it back.
     pub fn take_capture(&mut self) -> Option<Vec<u32>> {
         match self {
-            Self::Software { software, .. } => Some(software.pixels().to_vec()),
+            // Copied while the frame was still the raster target, so the
+            // capture is exact even though the pixels have been handed on.
+            Self::Software { capture, .. } => capture.take(),
             Self::Wgpu(_) => None,
             Self::Gl(surface) => surface.take_capture(),
         }
@@ -165,21 +170,23 @@ impl Renderer {
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
         match self {
             Self::Software {
-                software, surface, ..
+                software,
+                presenter,
+                capture,
+                capture_armed,
             } => {
                 software.render(frame);
-                let (Some(width), Some(height)) = (
-                    NonZeroU32::new(frame.width.max(1)),
-                    NonZeroU32::new(frame.height.max(1)),
-                ) else {
-                    return Err("zero-sized frame".into());
-                };
-                surface.resize(width, height).map_err(|err| err.to_string())?;
-                let mut buffer = surface.buffer_mut().map_err(|err| err.to_string())?;
-                for (dst, src) in buffer.iter_mut().zip(software.pixels().iter()) {
-                    *dst = *src & 0x00FF_FFFF;
+                if std::mem::take(capture_armed) {
+                    *capture = Some(software.pixels().to_vec());
                 }
-                buffer.present().map_err(|err| err.to_string())?;
+                // Hand the finished pixels to the presenter and take a
+                // recycled buffer for the next frame, so rasterising frame
+                // N+1 starts while frame N is still on its way to the display
+                // server. The two buffers never overlap.
+                let next = presenter.buffer(frame.width, frame.height);
+                let pixels = software.take_pixels();
+                software.adopt_pixels(next);
+                presenter.submit(pixels, frame.width, frame.height);
                 Ok(())
             }
             Self::Wgpu(surface) => surface.render(frame),

@@ -2,8 +2,9 @@
 //! chooser.
 //!
 //! Reached from Options, next to Credits & Attribution. It uses the same
-//! tabbed sub-screen chrome as Video Settings: a header, a tab row, a list
-//! section and a footer with Done.
+//! tabbed page chrome as Create New World and Video Settings: a `MenuTabBar`
+//! flush against the top of the screen, the section under it and a footer with
+//! Done.
 //!
 //! The Accounts tab is laid out like the resource pack list: 36 px rows, a
 //! 32 px icon, and the icon itself carries the three buttons (play, move up,
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use crate::accounts::{self, Account, Accounts, AuthEvent};
 use crate::assets::download::{self, Progress};
-use crate::assets::Assets;
+use crate::assets::{Assets, Texture};
 use crate::gfx::{Filter, Frame, Painter, PanoramaFaces};
 use crate::gui::menu::{self, Action};
 use crate::gui::panorama::Panorama;
@@ -47,11 +48,8 @@ const TAB_BASE: u32 = 300;
 /// One Delete button per row, numbered from here.
 const DELETE_BASE: u32 = 1000;
 
-const TAB_WIDTH: i32 = 100;
-const TAB_GAP: i32 = 4;
 const LIST_TOP: i32 = 64;
 const SUB_TITLE_Y: i32 = 20;
-const SUB_CONTENT_TOP: i32 = 36;
 
 // Account rows follow `PackSelectionScreen`'s list: a 36 px slot with a 32 px
 // icon, and a 13 px gap reserved above the rows for a message.
@@ -404,16 +402,11 @@ fn chooser_mode(state: &State) -> Mode {
 }
 
 fn add_tabs(ui: Ui, state: &State, widgets: &mut Widgets) {
-    let total = TABS.len() as i32 * TAB_WIDTH + (TABS.len() as i32 - 1) * TAB_GAP;
-    let start = ui.width / 2 - total / 2;
+    // The tab row sits flush against the top of the screen, where the Create
+    // New World tabs are, instead of under a page title.
     for (index, label) in TABS.iter().enumerate() {
         widgets.tab(
-            Rect::new(
-                start + index as i32 * (TAB_WIDTH + TAB_GAP),
-                SUB_CONTENT_TOP,
-                TAB_WIDTH,
-                20,
-            ),
+            menu::tab_rect(ui, index, TABS.len(), 0),
             *label,
             TAB_BASE + index as u32,
             index == state.tab,
@@ -626,7 +619,7 @@ pub fn widgets(ui: Ui, accounts: &Accounts, state: &State, installed: bool) -> W
         }
     }
     widgets.button(
-        Rect::new(ui.width / 2 - 75, ui.height - 27, 150, 20),
+        Rect::new(ui.width / 2 - 75, ui.height - 28, 150, 20),
         "Done",
         DONE_ID,
     );
@@ -658,22 +651,21 @@ pub fn render(
     let mut painter = Painter::new(frame);
     menu::draw_background(
         &mut painter,
+        assets,
+        ui,
         panorama,
         fov_degrees,
         background,
-        assets.backdrop.as_ref(),
-        ui,
         blur,
     );
-    menu::draw_submenu_chrome(&mut painter, assets, ui);
-    assets.font.draw_centered(
-        &mut painter,
-        "MCRender",
-        ui.width / 2,
-        SUB_TITLE_Y,
-        WHITE,
-        true,
-    );
+    let widgets = widgets(ui, accounts, state, installed);
+    // Same chrome as Create New World and Video Settings: the tab row names the
+    // page, so there is no separate title above it.
+    if let Some(bar) = menu::tab_bar_of(&widgets, TAB_BASE, TABS.len()) {
+        menu::draw_tabbed_page_chrome(&mut painter, assets, ui, bar);
+    } else {
+        menu::draw_submenu_chrome(&mut painter, assets, ui);
+    }
 
     match state.tab {
         0 => match state.mode {
@@ -683,7 +675,7 @@ pub fn render(
         _ => render_assets(&mut painter, assets, ui, state, installed),
     }
 
-    widgets(ui, accounts, state, installed).render(&mut painter, assets, mouse, focused);
+    widgets.render(&mut painter, assets, mouse, focused);
 }
 
 /// First launch: no assets boot screen any more, but no account either.
@@ -702,11 +694,11 @@ pub fn render_first_run(
     let mut painter = Painter::new(frame);
     menu::draw_background(
         &mut painter,
+        assets,
+        ui,
         panorama,
         fov_degrees,
         background,
-        assets.backdrop.as_ref(),
-        ui,
         blur,
     );
     menu::draw_submenu_chrome(&mut painter, assets, ui);
@@ -872,41 +864,54 @@ fn draw_account_icon(painter: &mut Painter, assets: &Assets, icon: Rect, offline
     }
 }
 
-/// The `resource_packs.png` cell of each account icon button, in the sheet's
-/// 256 px space: the pack screen's three cells, blitted whole over the 32 px
-/// icon, so both lists put the buttons on exactly the same pixels. `(96,0)`
-/// moves the row up, `(64,0)` moves it down, and `(0,0)` is the arrow that
-/// points into the list. The account list is the "selected" side, but its
-/// main button plays the account, so it is the right-pointing arrow where
-/// the selected pack row shows the left-pointing deselect arrow (`(32,0)`).
-fn icon_button_cell(part: RowPart) -> (i32, i32, i32, i32) {
-    match part {
-        RowPart::Play => (0, 0, ICON, ICON),
-        RowPart::Up => (96, 0, ICON, ICON),
-        RowPart::Down => (64, 0, ICON, ICON),
+/// The `transferable_list` cell each account icon button draws, whole over its
+/// 32 px icon, so both lists put the buttons on exactly the same pixels.
+/// `move_up` / `move_down` shift the row, and `select` is the arrow that points
+/// into the list: the account list is the "selected" side, but its main button
+/// plays the account, where the selected pack row shows the `unselect` arrow.
+/// Nothing else about the three buttons changes on hover.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PackCell {
+    Select,
+    SelectHighlighted,
+    MoveUp,
+    MoveUpHighlighted,
+    MoveDown,
+    MoveDownHighlighted,
+}
+
+impl PackCell {
+    fn texture<'a>(self, assets: &'a Assets) -> &'a Arc<Texture> {
+        let icons = &assets.pack_icons;
+        match self {
+            Self::Select => &icons.select,
+            Self::SelectHighlighted => &icons.select_highlighted,
+            Self::MoveUp => &icons.move_up,
+            Self::MoveUpHighlighted => &icons.move_up_highlighted,
+            Self::MoveDown => &icons.move_down,
+            Self::MoveDownHighlighted => &icons.move_down_highlighted,
+        }
+    }
+}
+
+fn icon_button_cell(part: RowPart, hovered: bool) -> PackCell {
+    match (part, hovered) {
+        (RowPart::Play, false) => PackCell::Select,
+        (RowPart::Play, true) => PackCell::SelectHighlighted,
+        (RowPart::Up, false) => PackCell::MoveUp,
+        (RowPart::Up, true) => PackCell::MoveUpHighlighted,
+        (RowPart::Down, false) => PackCell::MoveDown,
+        (RowPart::Down, true) => PackCell::MoveDownHighlighted,
     }
 }
 
 fn draw_icon_buttons(painter: &mut Painter, assets: &Assets, icon: Rect, part: RowPart) {
-    let sheet = &assets.resource_packs;
-    // Vanilla declares the sheet as 256x256, so the cells are in that space
-    // even if the file itself is a different size.
-    let sx = sheet.width as f32 / 256.0;
-    let sy = sheet.height as f32 / 256.0;
     for control in [RowPart::Play, RowPart::Up, RowPart::Down] {
-        let (u, v, w, h) = icon_button_cell(control);
-        // The hovered variant is the same cell one row (32 px) lower, tinted
-        // blue; nothing else about the three buttons changes on hover.
-        let hover = if control == part { ICON } else { 0 };
+        let texture = icon_button_cell(control, control == part).texture(assets);
         painter.rect(
-            sheet,
+            texture,
             icon,
-            [
-                u as f32 * sx,
-                (v + hover) as f32 * sy,
-                w as f32 * sx,
-                h as f32 * sy,
-            ],
+            [0.0, 0.0, texture.width as f32, texture.height as f32],
             WHITE,
             Filter::Nearest,
         );
@@ -1462,14 +1467,19 @@ mod tests {
     #[test]
     fn account_icon_buttons_use_the_pack_screen_cells() {
         // The three buttons are the pack screen's cells blitted whole over
-        // the 32 px icon, so the two lists share one layout. The main arrow
-        // is the play triangle `(0,0)`, not the pack screen's left-pointing
-        // deselect arrow `(32,0)`; (96,0) is up and (64,0) down, never the
-        // other way round, which is what made the hover highlight appear to
-        // swap the two chevrons.
-        assert_eq!(icon_button_cell(RowPart::Play), (0, 0, 32, 32));
-        assert_eq!(icon_button_cell(RowPart::Up), (96, 0, 32, 32));
-        assert_eq!(icon_button_cell(RowPart::Down), (64, 0, 32, 32));
+        // the 32 px icon, so the two lists share one layout. The main arrow is
+        // the play triangle (`select`), not the pack screen's left-pointing
+        // deselect arrow (`unselect`); `move_up` is up and `move_down` down,
+        // never the other way round, which is what made the hover highlight
+        // appear to swap the two chevrons. Hover swaps in the `_highlighted`
+        // sprite of the same cell.
+        assert_eq!(icon_button_cell(RowPart::Play, false), PackCell::Select);
+        assert_eq!(
+            icon_button_cell(RowPart::Play, true),
+            PackCell::SelectHighlighted
+        );
+        assert_eq!(icon_button_cell(RowPart::Up, false), PackCell::MoveUp);
+        assert_eq!(icon_button_cell(RowPart::Down, false), PackCell::MoveDown);
 
         // The hit split is the pack screen's: left half plays the account,
         // right half moves the row, and the seam is the row's own action.

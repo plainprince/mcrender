@@ -26,7 +26,9 @@ pub struct Settings {
     /// Panorama Scroll Speed, `0.0..=1.0`: vanilla's multiplier, 1.0 = 100 %
     /// and the default. It becomes degrees per second in the title screen.
     pub panorama_speed: f32,
-    /// Strength of the menu backdrop blur, 0..=100.
+    /// Vanilla's `menuBackgroundBlurriness`, 0..=10: 0 is "OFF", 1..10 are
+    /// the option's whole steps. The renderer multiplies it by ten wherever a
+    /// blur strength is needed.
     pub menu_blur: i32,
     /// Chat delay in seconds, 0.0..=6.0 in 0.1 s steps (0 is "None").
     pub chat_delay: f32,
@@ -41,6 +43,14 @@ pub struct Settings {
     /// sounds. The Music & Sounds page toggles it; drawing the subtitles
     /// comes later.
     pub subtitles: bool,
+    /// `options.hideSplashTexts`: no splash on the title screen.
+    pub hide_splash: bool,
+    /// `options.darkMojangStudiosBackgroundColor`, which vanilla labels
+    /// "Monochrome Logo": the title logo is drawn in greys.
+    pub monochrome_logo: bool,
+    /// `options.skipMultiplayerWarning`: the "Caution: Third-Party Online
+    /// Play" dialog is not shown before the server list again.
+    pub skip_multiplayer_warning: bool,
     /// HRTF-based directional audio, `options.directionalAudio`.
     pub directional_audio: bool,
     /// How often music starts, `options.music_frequency`. Vanilla applies it
@@ -69,13 +79,18 @@ impl Default for Settings {
             max_fps: 120,
             vsync: true,
             fov: DEFAULT_FOV,
-            panorama_set: "1.20.1".to_owned(),
+            // The current release's own panorama; the older sets stay
+            // selectable on the Video Settings page.
+            panorama_set: crate::assets::DEFAULT_PANORAMA_SET.to_owned(),
             panorama_speed: DEFAULT_PANORAMA_SPEED,
-            menu_blur: 50,
+            menu_blur: 5,
             chat_delay: 0.0,
             notification_time: 1.0,
             sound_volumes: [1.0; Category::COUNT],
             subtitles: false,
+            hide_splash: false,
+            monochrome_logo: false,
+            skip_multiplayer_warning: false,
             directional_audio: false,
             music_frequency: MusicFrequency::default(),
             music_toast: MusicToast::default(),
@@ -161,7 +176,10 @@ impl Settings {
                         .clamp(0.0, 1.0);
                 }
                 "menuBlur" => {
-                    settings.menu_blur = value.parse().unwrap_or(50).clamp(0, 100);
+                    let value: i32 = value.parse().unwrap_or(5);
+                    // Older saves stored a percentage; the option is 0..=10.
+                    let blur = if value > 10 { (value + 5) / 10 } else { value };
+                    settings.menu_blur = blur.clamp(0, 10);
                 }
                 "chatDelay" => {
                     settings.chat_delay = round_tenths(
@@ -212,6 +230,13 @@ impl Settings {
                 }
                 "debug" => settings.debug = value == "true",
                 "showSubtitles" => settings.subtitles = value == "true",
+                "hideSplashTexts" => settings.hide_splash = value == "true",
+                "darkMojangStudiosBackgroundColor" => {
+                    settings.monochrome_logo = value == "true";
+                }
+                "skipMultiplayerWarning" => {
+                    settings.skip_multiplayer_warning = value == "true";
+                }
                 "directionalAudio" => settings.directional_audio = value == "true",
                 "audioDevice" => settings.sound_device = value.to_owned(),
                 "musicFrequency" => {
@@ -272,7 +297,7 @@ impl Settings {
             })
             .collect();
         let contents = format!(
-            "guiScale:{}\nmaxFps:{}\nenableVsync:{}\nfov:{}\npanoramaSet:{}\npanoramaSpeed:{:.2}\nmenuBlur:{}\nchatDelay:{:.1}\nnotificationDisplayTime:{:.1}\nshowSubtitles:{}\ndirectionalAudio:{}\naudioDevice:{}\nmusicFrequency:{}\nmusicToast:{}\n{}lang:{}\nresourcePacks:{}\ngraphicsBackend:{}\ndisabledBackends:{}\ndebug:{}\n",
+            "guiScale:{}\nmaxFps:{}\nenableVsync:{}\nfov:{}\npanoramaSet:{}\npanoramaSpeed:{:.2}\nmenuBlur:{}\nchatDelay:{:.1}\nnotificationDisplayTime:{:.1}\nshowSubtitles:{}\nhideSplashTexts:{}\ndarkMojangStudiosBackgroundColor:{}\nskipMultiplayerWarning:{}\ndirectionalAudio:{}\naudioDevice:{}\nmusicFrequency:{}\nmusicToast:{}\n{}lang:{}\nresourcePacks:{}\ngraphicsBackend:{}\ndisabledBackends:{}\ndebug:{}\n",
             self.gui_scale,
             self.max_fps,
             self.vsync,
@@ -283,6 +308,9 @@ impl Settings {
             self.chat_delay,
             self.notification_time,
             self.subtitles,
+            self.hide_splash,
+            self.monochrome_logo,
+            self.skip_multiplayer_warning,
             self.directional_audio,
             self.sound_device,
             self.music_frequency.name(),
@@ -454,7 +482,7 @@ mod tests {
         settings.fov = 110;
         settings.panorama_set = "1.21.1".to_owned();
         settings.panorama_speed = 0.5;
-        settings.menu_blur = 80;
+        settings.menu_blur = 7;
         settings.debug = true;
         settings.chat_delay = 3.5;
         settings.notification_time = 1.5;
@@ -474,7 +502,7 @@ mod tests {
         assert_eq!(loaded.fov, 110);
         assert_eq!(loaded.panorama_set, "1.21.1");
         assert_eq!(loaded.panorama_speed, 0.5);
-        assert_eq!(loaded.menu_blur, 80);
+        assert_eq!(loaded.menu_blur, 7);
         assert!(loaded.debug);
         assert_eq!(loaded.chat_delay, 3.5);
         assert_eq!(loaded.notification_time, 1.5);

@@ -77,12 +77,12 @@ impl LanguageManager {
                 region,
             });
         }
-        languages.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.region.to_lowercase().cmp(&b.region.to_lowercase()))
-        });
+        // `LanguageManager.getLanguages()` is a `TreeMap` keyed by locale code,
+        // so the screen lists them in code order (`en_gb`, `en_nz`, `en_pt`,
+        // `en_ud`, `en_us`, `enp`, `enws`, ...). Sorting by display name instead
+        // put "English (United Kingdom)" after "English (New Zealand)" and
+        // moved every locale that is not in English out of its vanilla row.
+        languages.sort_by(|a, b| a.code.cmp(&b.code));
 
         let mut translations = HashMap::new();
         translations.insert("en_us".to_owned(), parse_file(&en_us_path)?);

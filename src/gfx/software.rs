@@ -5,7 +5,7 @@
 //! reference cannot drift from the hardware paths.
 
 use crate::assets::Texture;
-use crate::canvas::{Canvas, WHITE};
+use crate::canvas::{blend, Canvas, WHITE};
 use crate::gfx::mesh::{Mesh, Vertex};
 use crate::gfx::{Clip, Filter, Frame};
 use crate::gui::panorama;
@@ -50,6 +50,16 @@ impl Software {
     pub fn pixels(&self) -> &[u32] {
         &self.canvas.pixels
     }
+
+    /// Move the finished frame out so it can be presented without a copy.
+    pub fn take_pixels(&mut self) -> Vec<u32> {
+        self.canvas.take_pixels()
+    }
+
+    /// Rasterise the next frame into a recycled pixel buffer.
+    pub fn adopt_pixels(&mut self, pixels: Vec<u32>) {
+        self.canvas.adopt_pixels(pixels);
+    }
 }
 
 fn draw_mesh(canvas: &mut Canvas, mesh: &Mesh) {
@@ -81,6 +91,14 @@ fn draw_mesh(canvas: &mut Canvas, mesh: &Mesh) {
     }
 }
 
+/// Fill one triangle.
+///
+/// The edge functions are affine in the pixel centre, so each row evaluates
+/// them once and then only adds a constant x step; the same holds for the
+/// interpolated UVs and tint. `w0 + w1 + w2` is the triangle's area, so the
+/// barycentric normalisation is a constant that is folded into the
+/// interpolants up front. What is left in the inner loop is adds, three sign
+/// tests, one texture fetch and one blend.
 fn raster_triangle(
     canvas: &mut Canvas,
     triangle: [Vertex; 3],
@@ -119,47 +137,93 @@ fn raster_triangle(
         min_y = min_y.max(clip.y);
         max_y = max_y.min(clip.y + clip.h);
     }
+    // The canvas bounds belong to the clip as well. Folding them into the
+    // pixel range lets the loop index the frame buffer directly, without a
+    // bounds check for every pixel.
+    let (width, height) = (canvas.width as i32, canvas.height as i32);
+    let min_x = min_x.max(0);
+    let min_y = min_y.max(0);
+    let max_x = max_x.min(width);
+    let max_y = max_y.min(height);
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
 
-    let clamp = |value: f32| {
-        if inclusive {
-            value >= 0.0
-        } else {
-            value > 0.0
-        }
-    };
+    // Edge function gradients: (d/dx, d/dy) for w0, w1, w2.
+    let edges = [
+        [sign * -(p[2][1] - p[1][1]), sign * (p[2][0] - p[1][0])],
+        [sign * -(p[0][1] - p[2][1]), sign * (p[0][0] - p[2][0])],
+        [sign * -(p[1][1] - p[0][1]), sign * (p[1][0] - p[0][0])],
+    ];
+    // `w0 + w1 + w2` is the triangle's (signed) area, so its reciprocal is the
+    // constant barycentric normalisation.
+    let inv = 1.0 / area.abs();
+    let uvs = [triangle[0].uv, triangle[1].uv, triangle[2].uv];
+    let tints = [triangle[0].color, triangle[1].color, triangle[2].color];
+    // Interpolants scaled by `inv`: value(x) = base + step * (x - min_x).
+    let mut uv_base = [0.0f32; 2];
+    let mut uv_step = [0.0f32; 2];
+    for channel in 0..2 {
+        uv_step[channel] = (uvs[0][channel] * edges[0][0]
+            + uvs[1][channel] * edges[1][0]
+            + uvs[2][channel] * edges[2][0])
+            * inv;
+    }
+    let mut tint_base = [0.0f32; 4];
+    let mut tint_step = [0.0f32; 4];
+    for channel in 0..4 {
+        tint_step[channel] = (tints[0][channel] * edges[0][0]
+            + tints[1][channel] * edges[1][0]
+            + tints[2][channel] * edges[2][0])
+            * inv;
+    }
+
+    let pixels = &mut canvas.pixels;
+    let stride = canvas.width as usize;
+    let tex_width = texture.width as f32;
+    let tex_height = texture.height as f32;
+    let tex_wrap_x = texture.width as i32;
+    let tex_wrap_y = texture.height as i32;
 
     for y in min_y..max_y {
+        let py = y as f32 + 0.5;
+        let px = min_x as f32 + 0.5;
+        let mut w = [
+            sign * ((p[2][0] - p[1][0]) * (py - p[1][1]) - (p[2][1] - p[1][1]) * (px - p[1][0])),
+            sign * ((p[0][0] - p[2][0]) * (py - p[2][1]) - (p[0][1] - p[2][1]) * (px - p[2][0])),
+            sign * ((p[1][0] - p[0][0]) * (py - p[0][1]) - (p[1][1] - p[0][1]) * (px - p[0][0])),
+        ];
+        for channel in 0..2 {
+            uv_base[channel] = (w[0] * uvs[0][channel] + w[1] * uvs[1][channel]
+                + w[2] * uvs[2][channel])
+                * inv;
+        }
+        for channel in 0..4 {
+            tint_base[channel] = (w[0] * tints[0][channel] + w[1] * tints[1][channel]
+                + w[2] * tints[2][channel])
+                * inv;
+        }
+        let mut uv = uv_base;
+        let mut tint = tint_base;
+        let row = &mut pixels[y as usize * stride..(y as usize + 1) * stride];
         for x in min_x..max_x {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let w0 = sign
-                * ((p[2][0] - p[1][0]) * (py - p[1][1])
-                    - (p[2][1] - p[1][1]) * (px - p[1][0]));
-            let w1 = sign
-                * ((p[0][0] - p[2][0]) * (py - p[2][1])
-                    - (p[0][1] - p[2][1]) * (px - p[2][0]));
-            let w2 = sign
-                * ((p[1][0] - p[0][0]) * (py - p[0][1])
-                    - (p[1][1] - p[0][1]) * (px - p[0][0]));
-            if !clamp(w0) || !clamp(w1) || !clamp(w2) {
-                continue;
-            }
-            let inv = 1.0 / (w0 + w1 + w2);
-            let mut uv = [0.0f32; 2];
-            let mut tint = [0.0f32; 4];
+            let inside = if inclusive {
+                w[0] >= 0.0 && w[1] >= 0.0 && w[2] >= 0.0
+            } else {
+                w[0] > 0.0 && w[1] > 0.0 && w[2] > 0.0
+            };
+            w[0] += edges[0][0];
+            w[1] += edges[1][0];
+            w[2] += edges[2][0];
+            let (u, v) = (uv[0], uv[1]);
+            let (alpha_tint, r_tint, g_tint, b_tint) = (tint[3], tint[0], tint[1], tint[2]);
             for channel in 0..2 {
-                uv[channel] = (w0 * triangle[0].uv[channel]
-                    + w1 * triangle[1].uv[channel]
-                    + w2 * triangle[2].uv[channel])
-                    * inv;
+                uv[channel] += uv_step[channel];
             }
             for channel in 0..4 {
-                tint[channel] = (w0 * triangle[0].color[channel]
-                    + w1 * triangle[1].color[channel]
-                    + w2 * triangle[2].color[channel])
-                    * inv;
+                tint[channel] += tint_step[channel];
             }
-            if tint[3] <= 0.0 {
+            if !inside || alpha_tint <= 0.0 {
                 continue;
             }
 
@@ -167,27 +231,24 @@ fn raster_triangle(
             // wgpu backends use: tiled backgrounds sample past u/v = 1.
             let (r, g, b, a) = match filter {
                 Filter::Nearest => {
-                    let tx = (uv[0] * texture.width as f32).floor() as i32;
-                    let ty = (uv[1] * texture.height as f32).floor() as i32;
-                    texture.texel(
-                        tx.rem_euclid(texture.width as i32),
-                        ty.rem_euclid(texture.height as i32),
-                    )
+                    let tx = ((u * tex_width).floor() as i32).rem_euclid(tex_wrap_x);
+                    let ty = ((v * tex_height).floor() as i32).rem_euclid(tex_wrap_y);
+                    texture.texel(tx, ty)
                 }
-                Filter::Linear => texture.bilinear_texel_repeat(
-                    uv[0] * texture.width as f32 - 0.5,
-                    uv[1] * texture.height as f32 - 0.5,
-                ),
+                Filter::Linear => {
+                    texture.bilinear_texel_repeat(u * tex_width - 0.5, v * tex_height - 0.5)
+                }
             };
-            let alpha = (a * tint[3]).round().clamp(0.0, 255.0) as u32;
+            let alpha = (a * alpha_tint).round().clamp(0.0, 255.0) as u32;
             if alpha == 0 {
                 continue;
             }
             let color = (alpha << 24)
-                | (((r * tint[0]).round().clamp(0.0, 255.0) as u32) << 16)
-                | (((g * tint[1]).round().clamp(0.0, 255.0) as u32) << 8)
-                | ((b * tint[2]).round().clamp(0.0, 255.0) as u32);
-            canvas.blend_pixel(x, y, color);
+                | (((r * r_tint).round().clamp(0.0, 255.0) as u32) << 16)
+                | (((g * g_tint).round().clamp(0.0, 255.0) as u32) << 8)
+                | ((b * b_tint).round().clamp(0.0, 255.0) as u32);
+            let index = x as usize;
+            row[index] = blend(row[index], color);
         }
     }
 }

@@ -9,6 +9,7 @@ pub mod packscreen;
 pub mod panorama;
 pub mod title;
 pub mod widget;
+pub mod worlds;
 
 /// Vanilla GUI scale and the resulting scaled (GUI) resolution.
 #[derive(Clone, Copy, Debug)]

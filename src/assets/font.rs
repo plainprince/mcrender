@@ -183,6 +183,14 @@ impl Font {
         text.chars().map(|ch| self.advance(ch)).sum()
     }
 
+    /// True when every character has a glyph. The three bitmap sheets cover
+    /// Latin, Greek and Cyrillic (and Latin-1 punctuation); scripts that need
+    /// the unicode font, which this renderer does not load, do not.
+    pub fn covers(&self, text: &str) -> bool {
+        text.chars()
+            .all(|ch| ch == ' ' || self.glyphs.contains_key(&ch))
+    }
+
     /// Width of [`draw_bold`](Self::draw_bold), which adds a pixel of gap after
     /// every character.
     pub fn width_bold(&self, text: &str) -> i32 {

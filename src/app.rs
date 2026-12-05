@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use crate::gui::menu::{self, Action as MenuAction, LanguageState, ScreenId, Soun
 use crate::gui::packscreen::{self, PackScreenState};
 use crate::gui::title::{Action, TitleScreen};
 use crate::gui::widget::{Hit, Widgets};
+use crate::gui::worlds;
 use crate::gui::Ui;
 use crate::settings::{MAX_FPS_UNLIMITED, Settings, FOV_MAX, FOV_MIN};
 use crate::Options;
@@ -67,6 +68,43 @@ pub fn run_boot(
     event_loop.run_app(&mut app).map_err(|err| err.to_string())
 }
 
+/// Render one frame of the title screen, or of the `--screen` menu, without a
+/// window. `--screenshot` draws through the same code as the window loop, so
+/// menus capture exactly what they would show interactively (`--cursor`
+/// included) instead of the title screen.
+pub fn render_still(
+    assets: Assets,
+    title: TitleScreen,
+    options: Options,
+    settings: Settings,
+    settings_path: PathBuf,
+    accounts: crate::accounts::Accounts,
+) -> Result<Frame, String> {
+    let width = options.width.max(1);
+    let height = options.height.max(1);
+    let mut app = App::new(
+        Some(assets),
+        Some(title),
+        options,
+        settings,
+        settings_path,
+        accounts,
+    );
+    let ui = Ui::new(width, height, app.settings.gui_scale);
+    let mut frame = Frame::new(width, height, ui.scale);
+    // `mouse_gui` divides by the GUI scale: `--cursor` is in physical pixels,
+    // and menu hovers are hit-tested in GUI pixels like the windowed loop.
+    let mouse = app.mouse_gui(ui);
+    app.render_screen(
+        &mut frame,
+        ui,
+        mouse,
+        crate::gui::panorama::DEFAULT_FOV_DEGREES,
+        None,
+    );
+    Ok(frame)
+}
+
 impl App {
     fn new(
         assets: Option<Assets>,
@@ -98,6 +136,28 @@ impl App {
         if wants_accounts {
             screens.push(ScreenId::FirstAccount);
         }
+        // A page opened through `--screen` behaves like one opened by a click:
+        // `LanguageSelectScreen` and `PackSelectionScreen` focus their search
+        // boxes in `init`.
+        let initial_focus = match screens.last().copied() {
+            Some(ScreenId::Language) => Some(menu::LANGUAGE_SEARCH_ID),
+            Some(ScreenId::ResourcePack) => Some(packscreen::SEARCH_ID),
+            Some(ScreenId::CreateWorld) => Some(worlds::CREATE_NAME_ID),
+            _ => None,
+        };
+        // `--screen realms` opens the page the Realms button leads to, which
+        // normally only exists as the result of that click.
+        let (missing_screen, missing_body) = if screens.last().copied() == Some(ScreenId::Missing) {
+            (
+                assets
+                    .as_ref()
+                    .map(|assets| assets.text("menu.online"))
+                    .unwrap_or_default(),
+                "MCRender has no Realms support.".to_owned(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
         let video = VideoState::new(&settings);
         // The disk cache is keyed by the source pixels as well as the parameters,
         // so a resource-pack edit cannot silently reuse old blurred faces.
@@ -138,18 +198,24 @@ impl App {
             settings,
             settings_path,
             screens,
-            missing_screen: String::new(),
+            missing_screen,
+            missing_body,
             language: LanguageState::default(),
             sound_screen: SoundState::default(),
+            singleplayer: worlds::SelectWorldState::default(),
+            multiplayer: worlds::MultiplayerState::default(),
+            create_world: worlds::CreateWorldState::default(),
+            warning_checked: false,
             video,
-            menu_focus: None,
+            menu_focus: initial_focus,
             // Slider captured by the left mouse button for the current drag.
             drag_slider: None,
             shift: false,
             mouse_down: false,
             bench_samples: Vec::new(),
             bench_start: Instant::now(),
-            polled_draw: false,
+            present_on_redraw: false,
+            drawn: false,
             trim_at: None,
             panorama: RefCell::new(None),
             blurred: None,
@@ -232,9 +298,22 @@ struct App {
     screens: Vec<ScreenId>,
     /// Title of the current `ScreenId::Missing` page.
     missing_screen: String,
+    /// Body line under that title, which differs for the pages whose lack of
+    /// support has a better explanation than "not implemented".
+    missing_body: String,
     language: LanguageState,
     /// Scroll of the Music & Sounds list; reset each time the page opens.
     sound_screen: SoundState,
+    /// Scroll of the Select World list. The list stays empty until this
+    /// renderer can read saved levels, exactly like a first launch.
+    singleplayer: worlds::SelectWorldState,
+    /// Scroll of the Play Multiplayer list, likewise empty for now.
+    multiplayer: worlds::MultiplayerState,
+    /// Tab and values of the Create New World form.
+    create_world: worlds::CreateWorldState,
+    /// "Do not show this screen again" on the third-party play warning. It is
+    /// local to the dialog and only written to `options.txt` on Proceed.
+    warning_checked: bool,
     mouse_down: bool,
     bench_samples: Vec<f32>,
     bench_start: Instant,
@@ -266,9 +345,11 @@ struct App {
     blurred_job: Option<BlurKey>,
     /// Start the title-screen warm-up only once the real window size is known.
     precompute_started: bool,
-    /// True when the frame loop draws from `about_to_wait`, so the redraw
-    /// event for the same frame must not draw (and swap) a second time.
-    polled_draw: bool,
+    /// Frames are presented from the compositor's redraw event instead of
+    /// from the frame loop, so a slow display server never stalls drawing.
+    present_on_redraw: bool,
+    /// The back buffer holds a frame that has not been swapped yet.
+    drawn: bool,
 
     /// Do not start expensive blur work while the window manager is still
     /// settling the initial size or a resize is in progress.
@@ -353,6 +434,17 @@ impl App {
             ScreenId::Accessibility => {
                 menu::accessibility_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.settings)
             }
+            ScreenId::Singleplayer | ScreenId::Multiplayer => Widgets::new(),
+            ScreenId::MultiplayerWarning => worlds::warning_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                self.warning_checked,
+            ),
+            ScreenId::CreateWorld => worlds::create_world_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.create_world,
+            ),
             ScreenId::Language => menu::language_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui),
             ScreenId::ResourcePack => packscreen::pack_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui),
             ScreenId::McRender => crate::gui::config::widgets(
@@ -397,6 +489,17 @@ impl App {
         };
         match self.screen_widgets(ui, screen).hit(mouse) {
             Some(Hit::Slider(..)) => CursorIcon::EwResize,
+            Some(Hit::Click(id))
+                if (screen == ScreenId::CreateWorld
+                    && matches!(
+                        id,
+                        worlds::CREATE_NAME_ID | worlds::CREATE_SEED_ID
+                    ))
+                    || (screen == ScreenId::Language && id == menu::LANGUAGE_SEARCH_ID)
+                    || (screen == ScreenId::ResourcePack && id == packscreen::SEARCH_ID) =>
+            {
+                CursorIcon::Text
+            }
             Some(Hit::Click(..)) => CursorIcon::Pointer,
             None if screen == ScreenId::Language
                 && menu::language_row_at(self.assets.as_ref().expect(ASSETS_LOADED), ui, &self.language, mouse).is_some() =>
@@ -562,6 +665,32 @@ impl App {
             return;
         };
         let action = match screen {
+            ScreenId::Singleplayer => worlds::click_select_world(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Multiplayer => worlds::click_multiplayer(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            ScreenId::MultiplayerWarning => worlds::click_multiplayer_warning(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.warning_checked,
+                &mut self.menu_focus,
+            ),
+            ScreenId::CreateWorld => worlds::click_create_world(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.create_world,
+                &mut self.menu_focus,
+            ),
             ScreenId::Options => menu::click_options(
                 self.assets.as_ref().expect(ASSETS_LOADED),
                 ui,
@@ -667,9 +796,19 @@ impl App {
             Action::Language => MenuAction::Push(ScreenId::Language),
             Action::Accessibility => MenuAction::Push(ScreenId::Accessibility),
             Action::Quit => MenuAction::Quit,
-            Action::Singleplayer => MenuAction::MissingScreen("menu.singleplayer"),
-            Action::Multiplayer => MenuAction::MissingScreen("menu.multiplayer"),
+            // No level list is read yet, so it is always empty and vanilla's
+            // empty-list shortcut applies: Singleplayer opens Create New World
+            // directly, and Cancel pops back to this title screen.
+            Action::Singleplayer => MenuAction::Push(ScreenId::CreateWorld),
+            Action::Multiplayer => {
+                if self.settings.skip_multiplayer_warning {
+                    MenuAction::Push(ScreenId::Multiplayer)
+                } else {
+                    MenuAction::Push(ScreenId::MultiplayerWarning)
+                }
+            }
             Action::Realms => MenuAction::MissingScreen("menu.online"),
+            Action::Friends => MenuAction::MissingScreen("menu.friends"),
             Action::Credits => MenuAction::MissingScreen("options.credits_and_attribution"),
         };
         self.apply(action, event_loop);
@@ -683,6 +822,13 @@ impl App {
         fov_degrees: f32,
         background: Option<&Arc<PanoramaFaces>>,
     ) {
+        if self.screens.last() == Some(&ScreenId::Language) && !self.language.recentred {
+            if let Some(assets) = &self.assets {
+                self.language.scroll =
+                    menu::language_initial_scroll(assets, ui, &self.settings.language);
+                self.language.recentred = true;
+            }
+        }
         let panorama = self.title().panorama();
         let focus = self.menu_focus;
         match self.screens.last().copied() {
@@ -696,6 +842,8 @@ impl App {
                     ui,
                     mouse,
                     fov_degrees,
+                    !self.settings.hide_splash,
+                    self.settings.monochrome_logo,
                 ),
             Some(ScreenId::Options) => menu::render_options(
                 frame,
@@ -727,7 +875,7 @@ impl App {
                 self.video.tab,
                 panorama,
                 fov_degrees,
-                self.settings.menu_blur,
+                self.settings.menu_blur * 10,
                 background,
                 focus,
             ),
@@ -759,7 +907,7 @@ impl App {
                 mouse,
                 panorama,
                 fov_degrees,
-                self.settings.menu_blur,
+                self.settings.menu_blur * 10,
                 background,
                 &self.pack_screen,
                 focus,
@@ -774,7 +922,7 @@ impl App {
                 crate::assets::download::installed(&self.options.assets_root),
                 panorama,
                 fov_degrees,
-                self.settings.menu_blur,
+                self.settings.menu_blur * 10,
                 background,
                 focus,
             ),
@@ -786,7 +934,53 @@ impl App {
                 &self.mcr,
                 panorama,
                 fov_degrees,
-                self.settings.menu_blur,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Singleplayer) => worlds::render_select_world(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Multiplayer) => worlds::render_multiplayer(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::MultiplayerWarning) => worlds::render_multiplayer_warning(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                self.warning_checked,
+                focus,
+            ),
+            Some(ScreenId::CreateWorld) => worlds::render_create_world(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.create_world,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
                 background,
                 focus,
             ),
@@ -796,9 +990,10 @@ impl App {
                 ui,
                 mouse,
                 &self.missing_screen,
+                &self.missing_body,
                 panorama,
                 fov_degrees,
-                self.settings.menu_blur,
+                self.settings.menu_blur * 10,
                 background,
                 focus,
             ),
@@ -811,7 +1006,12 @@ impl App {
     fn precompute_blurred(&mut self, size: PhysicalSize<u32>) {
         let name = self.settings.panorama_set.clone();
         let faces = self.panorama_for(&name);
-        self.update_background(size, self.settings.fov as f32, self.settings.menu_blur, &faces);
+        self.update_background(
+            size,
+            crate::gui::panorama::DEFAULT_FOV_DEGREES,
+            self.settings.menu_blur * 10,
+            &faces,
+        );
     }
 
     /// Decoded faces for a panorama set, kept between frames: the draw path
@@ -1074,19 +1274,19 @@ impl App {
         if !self.screens.is_empty() {
             self.update_background(
                 size,
-                self.settings.fov as f32,
-                self.settings.menu_blur,
+                crate::gui::panorama::DEFAULT_FOV_DEGREES,
+                self.settings.menu_blur * 10,
                 &panorama,
             );
         }
 
         // Only hand the renderer a blurred cubemap whose key matches the
         // current blur/FOV/window/source; otherwise use the sharp panorama.
-        let blur = self.settings.menu_blur;
+        let blur = self.settings.menu_blur * 10;
         let background_key = (
             size.width.max(1),
             size.height.max(1),
-            self.settings.fov,
+            crate::gui::panorama::DEFAULT_FOV_DEGREES as i32,
             blur,
             self.panorama_hash,
         );
@@ -1107,7 +1307,7 @@ impl App {
             &mut frame,
             ui,
             mouse,
-            self.settings.fov as f32,
+            crate::gui::panorama::DEFAULT_FOV_DEGREES,
             background.as_ref(),
         );
         if self.settings.debug {
@@ -1127,6 +1327,7 @@ impl App {
     /// Submit a finished draw list, run the capture/bench exit conditions and
     /// recycle the frame. Shared by the boot screen and the game screens.
     fn present(&mut self, frame: Frame, event_loop: &ActiveEventLoop) {
+        let window = self.window.clone();
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
@@ -1135,8 +1336,21 @@ impl App {
         if self.options.capture.is_some() && self.frames + 1 == 60 {
             renderer.begin_capture();
         }
+        if let Some(window) = &window {
+            window.pre_present_notify();
+        }
         if let Err(err) = renderer.render(&frame) {
             eprintln!("[render] {err}");
+        }
+        self.drawn = true;
+        // With vsync on, the draw itself is the presented frame: the driver
+        // paces the swap. Otherwise the compositor's redraw event presents
+        // the latest finished frame.
+        if !self.present_on_redraw {
+            self.drawn = false;
+            if let Err(err) = renderer.present() {
+                eprintln!("[render] {err}");
+            }
         }
 
         self.frames += 1;
@@ -1324,6 +1538,32 @@ impl App {
             Some(ScreenId::FirstAccount) => {
                 crate::gui::config::click_first_run(ui, mouse, &self.mcr, &mut self.menu_focus)
             }
+            Some(ScreenId::Singleplayer) => worlds::click_select_world(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::Multiplayer) => worlds::click_multiplayer(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::MultiplayerWarning) => worlds::click_multiplayer_warning(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.warning_checked,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::CreateWorld) => worlds::click_create_world(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.create_world,
+                &mut self.menu_focus,
+            ),
             Some(ScreenId::Missing) => {
                 menu::click_missing(ui, mouse, &mut self.menu_focus)
             }
@@ -1397,6 +1637,11 @@ impl App {
             MenuAction::None => {}
             MenuAction::MissingScreen(key) => {
                 self.missing_screen = self.assets().text(key);
+                self.missing_body = if key == "menu.online" {
+                    "MCRender has no Realms support.".to_owned()
+                } else {
+                    "This screen is not implemented yet.".to_owned()
+                };
                 self.menu_focus = None;
                 self.drag_slider = None;
                 // Only one last-used control exists across the app: the title
@@ -1404,22 +1649,14 @@ impl App {
                 self.title_mut().clear_focus();
                 self.screens.push(ScreenId::Missing);
             }
-            MenuAction::Push(screen) => {
-                if screen == ScreenId::Video {
-                    self.video = VideoState::new(&self.settings);
+            MenuAction::Push(screen) => self.open_screen(screen),
+            MenuAction::ProceedMultiplayer(remember) => {
+                if remember {
+                    self.settings.skip_multiplayer_warning = true;
+                    self.save_settings();
                 }
-                if screen == ScreenId::McRender {
-                    self.mcr.mode = Mode::List;
-                    self.mcr.scroll = 0;
-                    self.mcr.refresh_expired(&self.accounts);
-                }
-                if screen == ScreenId::Sound {
-                    self.sound_screen = SoundState::default();
-                }
-                self.menu_focus = None;
-                self.drag_slider = None;
-                self.title_mut().clear_focus();
-                self.screens.push(screen);
+                self.screens.pop();
+                self.open_screen(ScreenId::Multiplayer);
             }
             MenuAction::Pop => {
                 if self.screens.last().copied() == Some(ScreenId::McRender) {
@@ -1490,6 +1727,14 @@ impl App {
                 self.settings.subtitles = !self.settings.subtitles;
                 self.save_settings();
             }
+            MenuAction::ToggleHideSplash => {
+                self.settings.hide_splash = !self.settings.hide_splash;
+                self.save_settings();
+            }
+            MenuAction::ToggleMonochromeLogo => {
+                self.settings.monochrome_logo = !self.settings.monochrome_logo;
+                self.save_settings();
+            }
             MenuAction::ToggleDirectionalAudio => {
                 self.settings.directional_audio = !self.settings.directional_audio;
                 self.save_settings();
@@ -1513,7 +1758,7 @@ impl App {
                 self.video.pending.debug = self.settings.debug;
                 self.save_settings();
             }
-            MenuAction::MenuBlur(value) => self.settings.menu_blur = value.clamp(0, 100),
+            MenuAction::MenuBlur(value) => self.settings.menu_blur = value.clamp(0, 10),
             MenuAction::ChatDelay(seconds) => {
                 self.settings.chat_delay = crate::settings::round_tenths(
                     seconds,
@@ -1620,6 +1865,165 @@ impl App {
                 println!("[menu] {key} (control not implemented yet)");
             }
         }
+    }
+
+    /// Open a menu page, resetting the state that belongs to it. Vanilla's
+    /// `init` is what clears the last-used highlight and focuses the search
+    /// boxes, so both happen here.
+    fn open_screen(&mut self, screen: ScreenId) {
+        if screen == ScreenId::Video {
+            self.video = VideoState::new(&self.settings);
+        }
+        if screen == ScreenId::McRender {
+            self.mcr.mode = Mode::List;
+            self.mcr.scroll = 0;
+            self.mcr.refresh_expired(&self.accounts);
+        }
+        if screen == ScreenId::Sound {
+            self.sound_screen = SoundState::default();
+        }
+        if screen == ScreenId::CreateWorld {
+            self.create_world = worlds::CreateWorldState::default();
+        }
+        if screen == ScreenId::Language {
+            self.language = LanguageState::default();
+        }
+        if screen == ScreenId::MultiplayerWarning {
+            self.warning_checked = false;
+        }
+        self.menu_focus = match screen {
+            // `LanguageSelectScreen` and `PackSelectionScreen` call
+            // `setInitialFocus(search)`, so the box owns the keyboard until
+            // the player clicks or tabs to another control.
+            ScreenId::Language => Some(menu::LANGUAGE_SEARCH_ID),
+            ScreenId::ResourcePack => Some(packscreen::SEARCH_ID),
+            // `CreateWorldScreen.init` focuses the world-name box: typing
+            // right after opening the page names the world.
+            ScreenId::CreateWorld => Some(worlds::CREATE_NAME_ID),
+            _ => None,
+        };
+        self.drag_slider = None;
+        self.title_mut().clear_focus();
+        self.screens.push(screen);
+    }
+
+    /// True while a Create New World text field owns the keyboard.
+    fn typing_create_world(&self) -> bool {
+        matches!(self.screens.last(), Some(ScreenId::CreateWorld))
+            && matches!(
+                self.menu_focus,
+                Some(worlds::CREATE_NAME_ID) | Some(worlds::CREATE_SEED_ID)
+            )
+    }
+
+    /// `EditBox` keyboard handling for the focused Create New World field.
+    /// Returns true when the field consumed the key, so typing cannot also
+    /// trigger a screen shortcut.
+    fn type_create_world(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let Some(id) = self.menu_focus else {
+            return false;
+        };
+        let (text, cursor) = match id {
+            worlds::CREATE_NAME_ID => (
+                &mut self.create_world.name,
+                &mut self.create_world.name_cursor,
+            ),
+            worlds::CREATE_SEED_ID => (
+                &mut self.create_world.seed,
+                &mut self.create_world.seed_cursor,
+            ),
+            _ => return false,
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape | NamedKey::Tab | NamedKey::F11) => false,
+            Key::Named(NamedKey::Backspace) => {
+                remove_before(text, cursor);
+                true
+            }
+            Key::Named(NamedKey::Delete) => {
+                remove_at(text, *cursor);
+                true
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                *cursor = cursor.saturating_sub(1);
+                true
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                *cursor = (*cursor + 1).min(text.chars().count());
+                true
+            }
+            Key::Named(NamedKey::Home) => {
+                *cursor = 0;
+                true
+            }
+            Key::Named(NamedKey::End) => {
+                *cursor = text.chars().count();
+                true
+            }
+            // Enter is consumed so it cannot activate the field's widget.
+            Key::Named(NamedKey::Enter) => true,
+            _ => {
+                if let Some(input) = event.text.as_ref() {
+                    for ch in input.chars().filter(|ch| !ch.is_control()) {
+                        if text.chars().count() < 32 {
+                            insert_at(text, cursor, ch);
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// True while a Language or Resource Packs search box owns the keyboard.
+    fn typing_search(&self) -> bool {
+        match self.screens.last().copied() {
+            Some(ScreenId::Language) => self.menu_focus == Some(menu::LANGUAGE_SEARCH_ID),
+            Some(ScreenId::ResourcePack) => self.menu_focus == Some(packscreen::SEARCH_ID),
+            _ => false,
+        }
+    }
+
+    /// `EditBox` keyboard handling for the focused search box: the caret sits
+    /// at the end of the text, and every edit refilters the list from the top.
+    fn type_search(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let mut changed = false;
+        let text = match self.screens.last().copied() {
+            Some(ScreenId::Language) => &mut self.language.search,
+            Some(ScreenId::ResourcePack) => &mut self.pack_screen.search,
+            _ => return false,
+        };
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape | NamedKey::Tab | NamedKey::F11) => return false,
+            Key::Named(NamedKey::Backspace) => {
+                text.pop();
+                changed = true;
+            }
+            // Enter is consumed so it cannot press the focused button.
+            Key::Named(NamedKey::Enter) => return true,
+            _ => {
+                if let Some(input) = event.text.as_ref() {
+                    for ch in input.chars().filter(|ch| !ch.is_control()) {
+                        if text.chars().count() < 32 {
+                            text.push(ch);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        // A changed query refilters the list, which vanilla resets to the top.
+        if changed {
+            match self.screens.last().copied() {
+                Some(ScreenId::Language) => self.language.scroll = 0,
+                Some(ScreenId::ResourcePack) => {
+                    self.pack_screen.available_scroll = 0;
+                    self.pack_screen.selected_scroll = 0;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     /// True while a username field on the current screen owns the keyboard.
@@ -1919,7 +2323,6 @@ impl App {
 
     fn apply_vsync(&mut self) {
         let enabled = self.settings.vsync;
-        eprintln!("[vsync] apply {enabled}");
         if let Some(renderer) = self.renderer.as_mut() {
             if let Err(err) = renderer.set_vsync(enabled) {
                 eprintln!("[vsync] {err}");
@@ -1959,9 +2362,25 @@ impl App {
                 &mut self.mcr,
                 vertical,
             ),
+            Some(ScreenId::Singleplayer) => {
+                worlds::scroll_select_world(ui, &mut self.singleplayer, vertical);
+            }
+            Some(ScreenId::Multiplayer) => {
+                worlds::scroll_multiplayer(ui, &mut self.multiplayer, vertical);
+            }
             _ => {}
         }
     }
+}
+
+/// The window/taskbar icon: vanilla's `pack.png` from the asset set, so the
+/// app is recognisable in a window list the way Minecraft is.
+fn window_icon(root: &Path) -> Option<winit::window::Icon> {
+    let image = image::open(root.join("assets/minecraft/pack.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    winit::window::Icon::from_rgba(image.into_raw(), width, height).ok()
 }
 
 impl ApplicationHandler for App {
@@ -1969,13 +2388,16 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes()
+        let mut attributes = Window::default_attributes()
             .with_title(format!(
                 "{} {}",
                 crate::gui::title::NAME,
                 crate::gui::title::VERSION
             ))
             .with_inner_size(PhysicalSize::new(self.options.width, self.options.height));
+        if let Some(icon) = window_icon(&self.options.assets_root) {
+            attributes = attributes.with_window_icon(Some(icon));
+        }
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
@@ -2135,6 +2557,14 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if event.state == ElementState::Pressed {
+                    if self.typing_create_world() && self.type_create_world(&event) {
+                        self.update_cursor();
+                        return;
+                    }
+                    if self.typing_search() && self.type_search(&event) {
+                        self.update_cursor();
+                        return;
+                    }
                     if self.typing_username() && self.type_username(&event) {
                         self.update_cursor();
                         return;
@@ -2187,19 +2617,19 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                // In polled modes the frame was already drawn from
-                // `about_to_wait`. Drawing again here added a second swap per
-                // compositor frame, and that swap blocked on the next vblank:
-                // a fast frame was followed by a ~12 ms one, which is the
-                // visible 57-60 fps stutter in an otherwise 1 ms frame loop.
-                if std::env::var_os("SPLIT").is_some() {
-                    if let Some(renderer) = self.renderer.as_mut() {
-                        let _ = renderer.present();
+                if self.present_on_redraw {
+                    // One swap per compositor frame. The frame loop keeps
+                    // drawing between callbacks, so a slow display server
+                    // throttles presentation instead of the frame loop.
+                    if self.drawn {
+                        self.drawn = false;
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            if let Err(err) = renderer.present() {
+                                eprintln!("[render] {err}");
+                            }
+                        }
                     }
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                } else if !self.polled_draw {
+                } else {
                     self.draw(event_loop);
                 }
                 return;
@@ -2212,7 +2642,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(window) = &self.window else {
+        let Some(window) = self.window.clone() else {
             return;
         };
         if let Some(at) = self.trim_at {
@@ -2225,13 +2655,6 @@ impl ApplicationHandler for App {
                 }
                 trim_heap();
             }
-        }
-        if let Some(v) = std::env::var("MAXFPS").ok().and_then(|v| v.parse::<i32>().ok()) {
-            self.settings.max_fps = v.clamp(10, MAX_FPS_UNLIMITED);
-        }
-        if std::env::var_os("FORCE_VSYNC").is_some() {
-            self.settings.vsync = true;
-            self.settings.max_fps = MAX_FPS_UNLIMITED;
         }
         if self.settings.max_fps < MAX_FPS_UNLIMITED {
             let budget = Duration::from_secs_f64(1.0 / self.settings.max_fps.max(1) as f64);
@@ -2252,30 +2675,50 @@ impl ApplicationHandler for App {
             }
             self.next_frame += budget;
             event_loop.set_control_flow(ControlFlow::Poll);
-            self.polled_draw = true;
+            self.present_on_redraw = true;
             self.draw(event_loop);
+            window.request_redraw();
             return;
         }
         if self.settings.max_fps >= MAX_FPS_UNLIMITED && !self.settings.vsync {
-            // Frame-limit and vsync off: draw without a detour through the
-            // redraw event. The extra request/event round trip otherwise lets
-            // the X11 server coalesce frames and introduces multi-millisecond
-            // gaps. With vsync on, polling would only spin while the swap
-            // blocks.
+            // No cap and no VSync: draw continuously from the event loop.
+            // The redraw event presents the newest finished frame at the
+            // display's pace, so a slow display server cannot stall the
+            // frame loop.
             event_loop.set_control_flow(ControlFlow::Poll);
-            self.polled_draw = true;
+            self.present_on_redraw = true;
             self.draw(event_loop);
-            return;
-        }
-        if std::env::var_os("SPLIT").is_some() {
-            event_loop.set_control_flow(ControlFlow::Poll);
-            self.draw(event_loop);
+            window.request_redraw();
             return;
         }
         // Complement-driven mode: one draw per compositor frame callback.
-        self.polled_draw = false;
+        self.present_on_redraw = false;
         event_loop.set_control_flow(ControlFlow::Wait);
         window.request_redraw();
+    }
+}
+
+/// Insert at a caret measured in `char`s, matching `EditBox`'s cursor units.
+fn insert_at(text: &mut String, cursor: &mut usize, ch: char) {
+    let byte = text
+        .char_indices()
+        .nth(*cursor)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len());
+    text.insert(byte, ch);
+    *cursor += 1;
+}
+
+fn remove_before(text: &mut String, cursor: &mut usize) {
+    if *cursor > 0 {
+        *cursor -= 1;
+        remove_at(text, *cursor);
+    }
+}
+
+fn remove_at(text: &mut String, index: usize) {
+    if let Some((byte, _)) = text.char_indices().nth(index) {
+        text.remove(byte);
     }
 }
 

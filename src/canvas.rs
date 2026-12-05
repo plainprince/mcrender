@@ -79,7 +79,28 @@ impl Canvas {
     }
 
     pub fn clear(&mut self, color: u32) {
-        self.pixels.fill(color);
+        // The pixel vector is handed to the presenter and replaced by a
+        // recycled one, so it can come back short or empty.
+        let len = (self.width * self.height) as usize;
+        if self.pixels.len() == len {
+            self.pixels.fill(color);
+        } else {
+            self.pixels = vec![color; len];
+        }
+    }
+
+    /// Move the pixels out, leaving the canvas empty. Used to hand a finished
+    /// frame to the presenter without copying it.
+    pub fn take_pixels(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pixels)
+    }
+
+    /// Adopt a recycled pixel vector as this canvas' target, reallocating only
+    /// when its size does not match.
+    pub fn adopt_pixels(&mut self, pixels: Vec<u32>) {
+        if pixels.len() == (self.width * self.height) as usize {
+            self.pixels = pixels;
+        }
     }
 
     #[inline]

@@ -1,7 +1,7 @@
 # mcrender
 
-A pixel-accurate reimplementation of the Minecraft: Java Edition **1.20.1**
-title screen in Rust, with switchable graphics backends.
+A pixel-accurate reimplementation of the Minecraft: Java Edition **26.3**
+title screen and menus in Rust, with switchable graphics backends.
 
 The GUI is authored once as a backend-agnostic draw list (textured quads plus
 one panorama command); every backend consumes the same list, so the layout,
@@ -15,13 +15,17 @@ A fresh checkout contains no Mojang art. The first start opens a
 **Downloading Assets** screen and fetches, straight from Mojang's public
 servers, everything the menu draws:
 
-- the 1.20.1 client jar (fonts, GUI sheets, splash text, pack icon) and that
-  version's asset index (title panorama, overlay, every language file, the
-  menu's `sounds.json`, button click and `music/menu` tracks),
+- the current release's client jar (fonts, GUI widget sprites, splash text,
+  pack icon) and that version's asset index (title panorama, overlay, every
+  language file, the menu's `sounds.json`, button click and menu music),
 - the two built-in packs `high_contrast` and `programmer_art`, from the
   index's `minecraft/resourcepacks/*.zip`,
-- the 1.20.5+ menu chrome (list wash and the two separators) and the 1.21.1 /
-  26.3 panorama sets from the newest published versions.
+- the menu chrome the jar does not carry (list wash and the two separators)
+  and the extra 1.20.1 / 1.21.1 panorama sets from those versions.
+
+`assets/.version` records which game the tree came from. A tree built by
+another version is dropped and rebuilt, so a locale the new release no longer
+ships cannot linger in the language list.
 
 The screen has a progress bar, a file counter and a percentage. A failed
 download explains itself, `R` retries (force-repairing half-written files) and
@@ -69,7 +73,7 @@ guiScale:0            # 0 = auto, otherwise 1..max
 maxFps:120            # 10..260, 260 = Unlimited
 enableVsync:true
 fov:70                # 30..110; 70 = Normal, 110 = Quake Pro
-panoramaSet:1.20.1    # 1.20.1 | 1.21.1 | 26.3 (config only for now)
+panoramaSet:26.3      # 26.3 (current) | 1.21.1 | 1.20.1 (config only for now)
 panoramaSpeed:1.00    # 0..1 multiplier; 1.00 = 100% = 2 deg/s (Accessibility)
 menuBlur:50           # 0..100 backdrop blur; 0 = no blur (Accessibility)
 chatDelay:0.0         # 0 = None, then 1/2/3 seconds (Accessibility)
@@ -86,34 +90,78 @@ graphicsBackend:auto  # auto | software | vulkan | d3d12 | metal | gl | gl4 | gl
 disabledBackends:     # comma-separated backends that failed to start
 ```
 
-* `Options...` follows the 1.20.1 screen pixel for pixel: the title is at
-  `y = 15`, the FOV slider and `Online...` top-align at `height/6 - 12`, and a
-  30 px spacer row separates them from vanilla's two-column grid. Grid cells
-  are 24 px apart (150x20 widget plus 5 px side and 4 px bottom padding); the
-  grid is Skin Customization | Music & Sounds, Video Settings | Controls,
-  Language | Chat Settings, Resource Packs | Accessibility, and Credits &
-  Attribution in the last left cell. Telemetry Data is intentionally omitted.
-  `Done` is 200x20 at `grid + 5*24 + 6`. Music & Sounds, Video Settings,
+* `Options...` follows 26.3's layout: the title is at `y = 12`, the FOV slider
+  and `Online...` at `y = 29`, and the two-column grid at `y = 91` with 24 px
+  pitch (150x20 widgets at centre-154 and centre+4, an 8 px gap). The grid is
+  Skin Customization | Music & Sounds, Video Settings | Controls, Language |
+  Chat Settings, Resource Packs | Accessibility, and MCRender... | Credits &
+  Attribution: 26.3's last row is Telemetry Data | Credits & Attribution, so
+  this renderer's own page takes the telemetry cell and Credits & Attribution
+  stays where the game draws it. `Done` is 200x20 at `height - 26`, matching
+  the measured capture. Music & Sounds, Video Settings,
   Language, Accessibility and Resource Packs open a real screen; Skin
   Customization, Controls, Chat Settings and Credits & Attribution open a
-  titled "not implemented" page instead of only logging the click.
-* Every page below `Options...` uses the modern 1.21 section chrome: a 33 px
+  titled "not implemented" page instead of only logging the click. The labels
+  are the buttons' own keys (`options.accessibility`, `options.chat`, ...), so
+  they carry vanilla's trailing `...`.
+* Every non-title screen renders the menu panorama at 75 % brightness, as
+  26.3's `Screen.renderBackground` does; the title is the only page that shows
+  it undimmed.
+* `Accessibility...` is 26.3's page rather than a shortened list: all 25 rows
+  (Narrator, Controls..., Closed Captions, High Contrast, menu blur, text and
+  chat opacity, line spacing, chat delay, notification time, view bobbing,
+  distortion/FOV/darkness effects, damage tilt, glint speed and strength, sky
+  flashes, monochrome logo, panorama speed, splash texts, narrator hotkey,
+  minecart rotation, contrast outlines) in the 150 px columns at 37 and a
+  25 px pitch, with the title centred in the 33 px header at 12, the header
+  separator at 31 (2 px above the list, like every other `OptionsList`) and
+  Accessibility Guide | Done at `height - 26`. Subtitles, High Contrast, menu
+  blur, chat delay, notification time and panorama speed are live; the other
+  rows draw vanilla's values and open a "not implemented" page when used.
+* `assets/minecraft/lang/en_us.json` is 26.3's own language file, so labels
+  match the game verbatim ("Closed Captions", "Hide Sky Flashes", "Menu
+  Background Blur", ...).
+* Every page below `Options...` uses the modern section chrome: a 33 px
   header, a 33 px footer, the `gui/menu_list_background` wash over the option
-  list (`y = 31` to `height - 31`) and 2 px separators at its top and bottom
-  edges. The list wash is what vanilla 1.20.5+ draws, and High Contrast
+  list's own bounds (`y = 33` to `height - 33` for a full-width `OptionsList`)
+  and 2 px separators blitted 2 px above and below them (`y = 31` and
+  `height - 33`). The list wash is what vanilla 1.20.5+ draws, and High Contrast
   replaces it with opaque black. It is tiled at 32 px like vanilla's
   `blit(..., 32, 32)`, so Programmer Art's opaque dirt list background
   stays a fine dirt section instead of one giant stretched tile, and the
   header and footer strips keep the same dirt as the un-sectioned Options
-  page. The title and rows keep their original coordinates: title at
-  `y = 20`, first row at `y = 36`, rows 25 px apart. Accessibility and Video
-  each have two 150x20 footer buttons at `height - 27` (Guide | Done and
-  Apply | Done). The main `Options...` grid deliberately keeps its 1.20.1
-  layout.
+  page. `HeaderAndFooterLayout` centres the 9 px title in the 33 px header, so
+  it sits at `y = 12`, and `OptionsList` starts its first row 4 px below the
+  list's top edge (`y = 37`), rows 25 px apart. Accessibility and Video each
+  have two 150x20 footer buttons at `height - 27` (Guide | Done and Apply |
+  Done); a page with the default footer has one 200x20 `Done` at the same
+  height. `Language...` and `Resource Packs...` set their own header and
+  footer heights (below). On the tabbed pages (Video Settings, MCRender and Create New
+  World) the tab row is flush against the top of the screen and stands in for
+  the title: the header separator is split around it, the page below is the
+  dimmed panorama exactly like the Create New World body (a second section wash
+  would make the open tab lighter than its page), and the footer line sits two
+  pixels above the 33 px footer with the buttons at `height - 28`. The tabs are
+  26.3's `MenuTabBar`: `min(400, width) - 28` px wide and 24 px tall, centred
+  with `roundToward(exact, 2)` and even widths that add up to the bar. Each tab
+  is a 130x24 `gui/sprites/widget/tab` nine-slice with 2 px sides and a
+  rounded 2 px top, open at the bottom; the selected tab lets the page itself
+  show through that outline so it joins the page, while the other tabs keep the
+  dark tab fill. Only hovering brightens a tab's outline
+  (keyboard focus does not); the selected tab also draws 26.3's one-pixel
+  white focus underline two pixels above its bottom edge, as wide as its
+  label (up to width minus four). The header separator stops two pixels above
+  the tab bottom and is split
+  around the bar, so it is only visible beside it. The tab labels are centred
+  in the tab, shifted one pixel down, and three pixels lower when
+  unselected. Select World and Play Multiplayer draw the same section at
+  vanilla's `AbstractSelectionList` bounds (Select World `y = 48` to
+  `height - 64`, Play Multiplayer `y = 32` to `height - 64`); their rows are
+  still empty.
 * `Video Settings...` is a custom Sodium-style page instead of vanilla's
-  immediate-apply rows: two tabs (`General`, `Graphics`) at the top of the
-  body and the full-width controls below them. `Apply` and `Done` sit together
-  in the footer. Values are staged in a copy of the settings and only written
+  immediate-apply rows: two tabs (`General`, `Graphics`) in the Create New
+  World tab strip and the full-width controls below them. `Apply` and `Done`
+  sit together in the footer. Values are staged in a copy of the settings and only written
   when the page is applied; `Esc` discards the staged values. `Apply` keeps
   the page open, while `Done` applies and closes it.
 * `General` has GUI Scale, Max Framerate and VSync, plus a half-width
@@ -122,37 +170,52 @@ disabledBackends:     # comma-separated backends that failed to start
   backend, with every OpenGL generation listed separately (`OpenGL 4.6`, `3.3`,
   `2.1`, and `1.x (fixed)`), so the fixed-function path is opt-in and never
   hides behind a generic "OpenGL" entry. The FOV slider lives on Options and
-  drives both the in-game FOV and the menu panorama projection. The panorama
+  stores vanilla's in-game camera FOV; it never changes the menu backdrop,
+  because vanilla's `CubeMap` is a fixed 85 degree projection and this
+  renderer has no world camera to apply the option to yet. The panorama
   selector is gone for now; per-client panoramas will come back through
   resource packs.
 * `Accessibility...` opens from the Options grid or the title accessibility
-  icon. It shows all 21 vanilla 1.20.1 accessibility rows in their original
-  order and pairings (Narrator through Panorama Scroll Speed). Chat Delay is a
-  0.0-6.0 s slider in 0.1 s steps (0 reads "None", the rest "N. N seconds"),
-  Notification Time is a 0.5x-10.0x slider in 0.1x steps around its 1.0x
-  default, and the settings this renderer has no
-  subsystem for remain faithful placeholders that log their translation key
-  when used. Narrator is visibly grayed out and inert because the renderer has
-  no narration backend. Panorama Scroll Speed is vanilla's 0..1 multiplier in
-  1 % steps, defaulting to 100 % (1.0, two degrees per second), and it and
-  Menu Blur (0% is fully off) are live, apply immediately and are saved when
-  the slider is released; the Video page does not stage them.
+  icon and is 26.3's page: 25 widgets in the order `AccessibilityOptionsScreen`
+  adds them, filled left then right per row at `y = 37` with a 25 px pitch
+  (Narrator, Controls..., Closed Captions, High Contrast, Menu Background
+  Blur, Text Background Opacity, Text Background, Chat Text Opacity, Line
+  Spacing, Chat Delay, Notification Time, View Bobbing, Distortion Effects,
+  FOV Effects, Darkness Pulsing, Damage Tilt, Glint Speed, Glint Strength,
+  Hide Sky Flashes, Monochrome Logo, Panorama Scroll Speed, Hide Splash Texts,
+  Narrator Hotkey, Rotate with Minecarts, High Contrast Block Outlines). The
+  title sits at `y = 12`, the header separator at 31, and the
+  Accessibility Guide | Done pair is 150x20 at `height - 26`. Closed Captions,
+  High Contrast, Menu Background Blur (vanilla's 0..=10 steps, printed as
+  `OFF`, `1` .. `10`), Chat Delay (0.0-6.0 s in 0.1 s steps), Notification
+  Time (0.5x-10.0x in 0.1x steps) and Panorama Scroll Speed (0..1 in 1 %
+  steps) are live and saved immediately; the rest draw vanilla's
+  values and log their translation key when used. Narrator and Rotate with
+  Minecarts are visibly grayed out (the renderer has no narration backend and
+  no world), so they are also skipped by Tab.
 * GUI Scale stores the user's preference unchanged. The effective scale is
   clamped to the window size when the UI is built, so a tiling window manager
   that has not resized the window yet cannot quietly rewrite 3 back to 2.
 * The native window cursor follows the hovered control: horizontal resize on
   sliders (including while dragging), and the pointer hand on buttons, cycles,
   tabs, title buttons and language rows. Empty menu space uses the default
-  arrow. Buttons and tabs keep the white hover outline while they are
-  focused/recently used, not just while the pointer is over them. The hovered
-  control and the last-used control may both highlight, but only one widget is
-  ever the last-used one. Sliders use vanilla's dedicated `gui/slider.png`: the
-  dark groove never highlights, only its light 8x20 handle does (hovered/focused
-  handle sprite), and dragging maps the cursor to the handle's centre. The
-  handle is nine-sliced with vanilla's clamped 4 px borders, so both its left
-  and right bevel survive at 8 px wide. Button and slider labels are centred
-  and use vanilla's scrolling-string motion when the text is wider than the
-  widget.
+  arrow. Buttons keep the white hover outline while they are focused/recently
+  used, not just while the pointer is over them; section tabs (26.3
+  `MenuTabButton`) only brighten their outline while the pointer is actually
+  over them. The hovered control and the last-used control may both highlight,
+  but only one widget is ever the last-used one. Sliders use vanilla's dedicated
+  `gui/sprites/widget/slider` groove: the dark groove never highlights, only its
+  8x20 `slider_handle` does (its `_highlighted` art while hovered), and dragging
+  maps the cursor to the handle's centre. The groove is nine-sliced with the
+  sprite's own 1 px border; the handle is drawn whole, which keeps both bevels
+  at 8 px wide. Button and slider labels are centred;
+  when the text is wider than the widget it scrolls at a steady speed and
+  rests for a second at each end, instead of vanilla's `sin(pi/2 * cos(...))`
+  ease that races through the middle and crawls at the ends. The traversal
+  time per pixel of overflow is that ease's average, so a label still takes
+  the same time to cross, only at a constant speed. The label is clipped to
+  its 2 px inset, not to the whole widget, so it is cut at the same edge
+  vanilla uses instead of reaching the sprite's border.
 * Keyboard traversal uses `Tab` / `Shift+Tab`; arrows never move focus.
   `Enter` / `Space` activate the highlighted control, or the first control on
   the screen when nothing has been used yet. When the last-used widget is a
@@ -186,6 +249,45 @@ disabledBackends:     # comma-separated backends that failed to start
   bursts after a delayed wake, because the lost intervals are recovered. With
   the limiter off, the event loop draws directly instead of going through a
   redraw-event round trip.
+* Presentation is decoupled from drawing. The OpenGL backend draws into the
+  back buffer without swapping; the compositor's `RedrawRequested` event
+  swaps the newest finished frame, at most once per display frame, after
+  `Window::pre_present_notify`. A display server that blocks therefore
+  throttles presentation, not the frame loop: presenting every drawn frame
+  queued hundreds of swaps per second against a 60 Hz compositor, which
+  blocked ~10-20 % of frames for a whole refresh each (the visible fps
+  spikes) and kept extra buffers in flight. With VSync on the callback draws
+  and the swap paces it, instead. Measured at 854x480 with VSync off: the
+  title screen went from 400 fps with p95 11.7 ms to 1900-2170 fps with
+  p50 0.04 ms and p95 0.2-0.4 ms; the remaining p99 spike is the display's
+  ~60 Hz presentation, about 1 % of frames. The frame itself is cheap
+  (0.04 ms): a loop that never presents measured 4790 fps. The wgpu backends
+  still present inside `Renderer::render` and are therefore paced by their
+  surface.
+* The software backend presents on its own thread. `softbuffer`'s
+  `Buffer::present` blocks until the display server (and the compositor behind
+  it) releases the frame, so pushing from the frame loop made the loop wait
+  for the display on every frame. Finished pixels are now handed to a
+  `present` worker that owns the surface; three buffers rotate between the
+  rasteriser, a waiting slot and the display server, and a buffer is only
+  handed back after `present` released it, so the compositor never reads
+  memory the loop is writing. Frames coalesce in the waiting slot: a newer
+  frame replaces a queued one whose buffer is recycled immediately, so the
+  loop is never made to wait for frames nobody will see. Measured at
+  1642x1788 (GUI 547x596) on the title screen, VSync on, cap 120: 65.5 ms per
+  frame (15.3 fps, p95 68.2) before, 51-52 ms mean / 50 ms p50 (19.3 fps, p95
+  66.5) after, with the handoff measured at 0.01 ms and `present` at 2.06 ms on
+  the worker. The three rotating frame buffers cost ~35 MB at that size.
+* The software rasteriser fills a triangle with incremental edge functions:
+  each row evaluates `w0..w2` once and then only adds a constant x step, the
+  barycentric normalisation is folded into the UV and tint interpolants up
+  front, and the canvas bounds are part of the clip so the inner loop indexes
+  the frame buffer without a per-pixel bounds check. `Texture::sample_uv`, the
+  hottest call in the CPU backdrop, now unpacks the four texels directly and
+  skips the alpha channel. The output is unchanged (a full frame differs from
+  the previous rasteriser by at most 2 levels per channel, from reassociated
+  float arithmetic), while the GUI quads went from 10.7 ms to 6.4 ms and the
+  panorama from 46 ms to 31 ms per frame at 1642x1788.
 * The OpenGL backend reads the framebuffer back only for the `--capture`
   frame. It used to call `glReadPixels` and convert every pixel on the CPU
   every frame, which stalled the GPU pipeline: at 1642x1788 GL2 measured about
@@ -193,7 +295,7 @@ disabledBackends:     # comma-separated backends that failed to start
   The generic `gl` fallback also tries GLES 2.0 before desktop 1.2 now,
   because drivers that reject desktop 2.1 can still expose GLES 3.x; taking
   1.2 first silently dropped that backend into fixed function.
-* All 145 locale files from the 1.20.1 asset index are listed, and resolve with
+* All 145 locale files from the 26.3 asset index (plus the jar's `en_us`) are listed, and resolve with
   an `en_us` fallback and support `%s`, `%1$s` and `%%`. Selecting a language
   retranslates every screen immediately. Only `en_us` and the selected locale
   are *parsed*: the list needs just each file's `language.name`/`language.region`
@@ -213,12 +315,15 @@ is handed back with `malloc_trim` as soon as the result is swapped in, so the
 build-time high-water mark no longer sticks. The disk blur cache went from
 1.5 GB to 121 MB, and a capture run (60 frames) takes 481-512 ms instead of
 549-599 ms because startup no longer decodes the unused panorama sets.
+The blur cache also kept `blur-*.tmp-*` files from a killed run forever
+(one was 11 MB); `prune_cache` now removes a temporary whose writing process
+is gone, or, off Linux, one that is over an hour old.
 Remaining bulk is the driver: the same frame costs ~137 MB on the software
 backend, and llvmpipe adds roughly 60-100 MB of texture, tile and JIT memory
 that the process cannot hand back.
 
-`--screen options|video|language|accessibility|resourcepack` opens a screen on
-startup, which is what the window-capture tests use.
+`--screen options|video|language|accessibility|resourcepack|singleplayer|multiplayer|createworld`
+opens a screen on startup, which is what the window-capture tests use.
 
 ### Textures and resource packs
 
@@ -295,7 +400,7 @@ Contrast's is opaque black, so its menus and option sections are pure black,
 Programmer Art's is already the darkened dirt, so it is not dimmed a second
 time, and the game's own is a translucent wash over the blurred panorama, so
 it darkens the view instead of hiding it. Packs from before 1.20.5 ship
-`gui/widgets.png` and/or `gui/options_background.png` instead and get the
+the widget sprite and/or `gui/options_background.png` instead and get the
 tiled `options_background.png` multiplied by 0.25, exactly like
 `Screen.renderDirtBackground`, so they keep the classic dirt. A
 panorama-only pack (like a title-screen pack) keeps the panorama. Screens
@@ -303,21 +408,26 @@ always draw the panorama and then the resolved `Assets::backdrop` on top, so
 the switch happens in the same reload as the rest of the pack's textures and
 no translucent art can ever black out a screen.
 
-`Resource Packs...` is the 1.20.1 `PackSelectionScreen`, pixel for pixel: two
-200 px lists at `width/2 - 204` and `width/2 + 4` running from `y = 32` to
-`height - 51`, 36 px rows with a 13 px header (`(int)(9 * 1.5)`), so rows start
-at `y0 + 4 + header = 49`; the title is at `y = 8`, the drop hint at `y = 20`,
-and `Open Pack Folder` / `Done` are 150x20 at `height - 48`. Rows draw the
-whole `pack.png` (or `misc/unknown_pack.png`) in the 32 px icon cell, the name
-truncated to 157 px with an ellipsis and the description word-wrapped into the
-two lines below it (`Font::wrap`, vanilla's `Font.split`), vanilla's red
-`0xFF770000` bar for a pack without readable `pack.mcmeta`, and the
-`gui/resource_packs.png` arrows over a hovered icon, one quarter per action
-like vanilla's `PackEntry`: select on the right half of an available pack,
-remove on the left half of an applied one, and move up/down on its top/bottom
-right quarters. Both move arrows are always drawn and the one the stack does
-not allow is dimmed, instead of disappearing. The scrollbar only appears
-when a list overflows.
+`Resource Packs...` is 26.3's `PackSelectionScreen`: a 49 px header with the
+`resourcePack.title` centred at `y = 4`, the "Drag and drop files into this
+window to add packs" hint at `y = 17` and a 200x15 search field at
+`(width/2 - 100, 30)`; two 200 px lists at `width/2 - 215` and `width/2 + 15`
+running from `y = 49` to `height - 33`, each opening with a centred bold,
+underlined `Available` / `Selected` header at `y = 53`; and `Open Pack Folder` /
+`Done` 150x20 at `height - 27`. Rows are 196 px wide, contain 2 px of
+padding, and start at `y = 64`: rows draw the
+whole `pack.png` (or `misc/unknown_pack.png`) in the 32 px icon cell at
+content `+2`, the name at `+34/+1`, truncated to 157 px with an ellipsis, and
+the description word-wrapped into the
+two lines below it (`Font::wrap`, vanilla's `Font.split`, with ` (built-in)`
+appended for the game's own packs, which is `PackSource.BUILTIN`'s decoration),
+vanilla's red `0xFF770000` bar for a pack without readable `pack.mcmeta`, and
+the `gui/sprites/transferable_list` arrows over a hovered icon, one 32x32 cell
+per action like vanilla's `PackEntry`: select on the right half of an
+available pack, remove on the left half of an applied one, and move up/down on
+its top/bottom right quarters (each cell has a `_highlighted` twin). Both move
+arrows are always drawn and the one the stack does not allow is dimmed,
+instead of disappearing. The scrollbar only appears when a list overflows.
 
 Modern versions draw this screen over the panorama like every other menu, so
 the backdrop is the (optionally blurred) panorama and each list only darkens
@@ -413,15 +523,16 @@ scheme renderers use for glossy reflections: one extra texture fetch per
 sample, no extra pass and no per-frame CPU work, with the blur constant in
 screen pixels. The GL 1.x fixed-function fallback can only bind one texture
 and keeps the full-blur level. The blur runs whenever the
-blur amount, FOV or window size changes; until it finishes the menus show the
-sharp panorama, then switch to the blurred cubemap. Results are cached in memory
-by (source hash, window size, FOV, blur) — one chain at a time, since each is
-~30 MB and anything else is a disk read away — and written atomically to
-`blur-cache/` beside `options.txt`, so a screen reopens instantly and the next
-launch loads the cached faces. The folder is pruned to the four newest files
-(`background::prune_cache`) at startup and after each write: one file is 30 MB
-per window size, FOV and blur level, so ordinary resizing had grown it to
-1.5 GB. Work is deferred briefly after a resize so the
+blur amount or the window size changes (the panorama projection is always
+vanilla's 85 degrees, so the FOV option cannot affect it); until it finishes
+the menus show the sharp panorama, then switch to the blurred cubemap. Results
+are cached in memory by (source hash, window size, blur) — one chain at a
+time, since each is ~30 MB and anything else is a disk read away — and written
+atomically to `blur-cache/` beside `options.txt`, so a screen reopens instantly
+and the next launch loads the cached faces. The folder is pruned to the four
+newest files (`background::prune_cache`) at startup and after each write: one
+file is 30 MB per window size and blur level, so ordinary resizing had grown
+it to 1.5 GB. Work is deferred briefly after a resize so the
 window manager's provisional startup size cannot trigger a wasted 30 MB blur. Rendering only uses a blur chain whose key matches the current
 settings; a cache miss falls back to the sharp panorama rather than showing a
 stale blur. At 0-2% the sharp cubemap is used directly and no precompute is
@@ -430,7 +541,9 @@ scheduled.
 ## Accounts and the MCRender page
 
 Options ends with `MCRender...`, beside Credits & Attribution. It is a tabbed
-sub-screen in the same style as Video Settings:
+sub-screen in the same style as Video Settings: the `Accounts` and `Assets`
+tabs are the same `MenuTabBar` at the top of the screen that Create New World
+uses, with no separate page title.
 
 - **Accounts** is a list built like the resource pack list: 36 px rows with a
   32 px icon, the account name and kind, a green marker on the one a launch
@@ -438,10 +551,10 @@ sub-screen in the same style as Video Settings:
   an account that signs in with Microsoft, and the same logo greyed out with a
   red line through it for an offline account. Hovering it shows the three
   overlay buttons in the pack screen's exact layout: the same 32 px
-  `resource_packs.png` cells blitted over the same icon pixels with the same
-  16 px split, except that the main arrow is the right-pointing play triangle
-  (`(0,0)`) where an applied pack row shows the left-pointing deselect arrow
-  (`(32,0)`). The left half plays that account, the right half moves it up or
+  `transferable_list` cells blitted over the same icon pixels with the same
+  16 px split, except that the main arrow is the `select` cell (the arrow that
+  points into the list) where an applied pack row shows `unselect`. The left
+  half plays that account, the right half moves it up or
   down the list. Play on a Microsoft account renews both its tokens from the
   stored Microsoft refresh token, with a panel that says what it is doing and
   an activity bar until the new session is in; the device-code sign-in is only
@@ -463,8 +576,9 @@ list is written to `mcrender-accounts.dat` beside `options.txt`, sealed with
 AES-256-GCM under a key derived from this machine's identifier; unlike
 vanilla's plain-text launcher file, copying it to another machine does not
 hand over working tokens. Offline accounts use the same store, with no secrets
-in them. This renderer has no multiplayer screens yet, so accounts are managed
-and refreshed but not otherwise used by a launch.
+in them. The world menus (`Singleplayer`, `Play Multiplayer` and `Create New
+World`) are drawn, but the game cannot save a level or join a server yet, so
+accounts are managed and refreshed but not otherwise used by a launch.
 
 Microsoft's sign-in page names the application behind the client id, and the
 shared public Minecraft client id this build falls back to belongs to Prism
@@ -477,10 +591,29 @@ variables.
 ## Accuracy
 
 - Assets are downloaded from Mojang's public servers on first launch (the
-  1.20.1 client jar and asset index, plus newer menu chrome), never copied
-  from a local game installation. No screenshots are used as source data.
+  current release's client jar and asset index, plus the menu chrome and
+  panorama sets it no longer ships), never copied from a local game
+  installation. No screenshots are used as source data.
 - Layout, GUI scaling, nine-slice buttons, splash transform, logo blur and font
-  advances follow the decompiled 1.20.1 title screen. The menu is branded
+  advances follow the decompiled 26.3 screens: the title screen draws 26.3's
+  layout (three 20x20 icon buttons at
+  `j + 72` — friends, language, accessibility — and Options/Quit at `j + 96`,
+  instead of 1.20.1's two icons beside Options/Quit at `j + 84`). The three
+  icon sprites are read from the 26.3 jar with the other modern chrome.
+- Select World and Play Multiplayer take their fixed chrome from the 26.3
+  client (`javap -c` on the cached jar): Play Multiplayer's title at `y = 12`
+  and its list from `y = 33` to `height - 60` (`HeaderAndFooterLayout(33, 60)`),
+  Select World's title at `y = 10`, the 200x20 search field at
+  `(width/2 - 100, 22)`, its list from `y = 48` to `height - 64` (36 px rows,
+  13 px header), the six
+  Select World buttons (150 px wide at `height - 52`, 72 px wide at
+  `height - 28`) and the two 308 px multiplayer footer rows with their 100
+  px and 74 px buttons. The game places the multiplayer rows and the Create
+  New World tab bodies with its layout engine, which this renderer does not
+  have, so those two offsets follow the world screen's 20 px rows. The Select
+  World search field is empty: `SelectWorldScreen` passes `selectWorld.search`
+  as the edit box's narration label, and only `setHint` draws grey placeholder
+  text, which the screen never calls. The menu is branded
   `Minecraft: Rust Edition Alpha <project version>` with a project copyright
   line, so the bottom text intentionally differs from vanilla.
 - Verified numerically on this machine with frozen time and `--splash 0` (the
@@ -546,19 +679,19 @@ textures. Nothing is decoded up front and nothing is decoded on the UI thread:
   `options.txt` keys (`soundCategory_master` … `soundCategory_ui`), and the
   sounds registry is `sounds.json` from the applied pack stack, so a resource
   pack can replace any event or sound file.
-- **Music & Sounds.** The page mirrors the current `SoundOptionsScreen`: a
-  full-width (310x20) Master Volume row at `y = 36`, the ten categories two
+- **Music & Sounds.** The page mirrors 26.3's `SoundOptionsScreen`: the title
+  centred in the 33 px header at `y = 12`, a full-width (310x20) Master Volume
+  row at `y = 37`, the ten categories two
   per 25 px row (Music | Jukebox/Note Blocks, Weather | Blocks, Hostile Mobs |
   Friendly Mobs, Players | Ambient/Environment, Narrator/Voice | UI), a
   full-width Device cycle, then Closed Captions | Directional Audio and
   Music Frequency | Music Toast. Volume labels are
   `options.percent_value` ("Music: 100%"), 0 is vanilla's "OFF"; the
   toggle reads "Closed Captions: OFF", cycles "Music Frequency: Default".
-  Every label resolves through the language keys: the pack's `en_us` supplies
-  1.20.1's strings, and the names Mojang renamed or added later
-  (Narrator/Voice, Hostile/Friendly Mobs, UI, Closed Captions, Music
-  Frequency, Music Toast) come from the current English strings in
-  `src/assets/lang.rs`; a selected locale still wins. Sliders apply
+  Every label resolves through the language keys: the downloaded `en_us`
+  supplies 26.3's strings, and the few names the renderer knows that are not
+  in it (Narrator/Voice, Hostile/Friendly Mobs, UI) still fall back to the
+  English strings in `src/assets/lang.rs`; a selected locale always wins. Sliders apply
   immediately and save on release; toggles and cycles apply and save on
   click. The Device row cycles "" (System Default) and the devices the
   backend lists, then reopens the output; a device that cannot be opened
@@ -614,7 +747,8 @@ cargo run --release -- --backend gl2 --capture out.png --debug
 
 Other flags: `--debug` (FPS/frame-time overlay; also in Video Settings →
 General), `--screen NAME` (options,
-sound, video, language, accessibility, resourcepack or mcrender), `--sound
+sound, video, language, accessibility, resourcepack, mcrender,
+singleplayer, multiplayer or createworld), `--sound
 NAME` (auto, openal, alsa or null), `--bench SECONDS`
 (frame-time statistics), `--scale N` (GUI
 scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
@@ -640,6 +774,32 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
   Video Settings, Language, Accessibility, Resource Packs and MCRender open a
   real screen. Chat Settings, Skin Customization, Controls and Credits &
   Attribution open a titled "not implemented" page. `Online...` does too.
+- Select World and Play Multiplayer draw vanilla's titles, list sections and
+  footer buttons but no rows: this renderer cannot read saved levels or a server
+  list yet. Since no level list exists, Singleplayer takes vanilla's
+  empty-list shortcut straight to Create New World, and Cancel there pops
+  back to the title screen instead of an empty Select World;
+  `--screen singleplayer` still opens the list page for captures. The
+  search field is empty (its
+  `selectWorld.search` string is only the edit box's narration label) and is
+  not clickable, and the list-dependent buttons stay in
+  vanilla's disabled sprite because nothing is selected. Create New World
+  lays its tabs out with 26.3's `GridLayoutTab` (each grid aligned at one
+  sixth of the body height, 8 px row spacing) and draws the labelled World
+  Name and seed fields from `widget/text_field` /
+  `widget/text_field_highlighted` with a blinking caret and the I-beam
+  pointer. The labels sit flush with the left edge of their fields. Both
+  fields are editable: click one (or Tab to it) and type; Backspace, Delete,
+  Home, End and the arrow keys work, up to 32 characters. Hardcore shows Hard
+  difficulty and OFF commands and disables both rows until another mode is
+  picked. Creating a level is still not
+  implemented: its button opens the "not implemented" page, as do the
+  Customize, Game Rules, Experiments and Data Packs pages. The seed box's
+  label is `selectWorld.enterSeed`, and its empty value shows the
+  `selectWorld.seedInfo` hint ("Leave blank for a random seed"). World Type
+  and Customize share the first row; Generate Structures and Bonus Chest use
+  26.3's `SwitchGrid` rows (label left, 44 px ON/OFF toggle right). The world
+  name defaults to 26.3's "New World".
 - No system OpenAL is installed on this machine, so the library actually
   loaded here is the one the first-launch install unpacked into `openal/`
   (Debian's `libopenal1`); the system-library lookup, Windows' `soft_oal.dll`

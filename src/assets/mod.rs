@@ -140,11 +140,41 @@ impl Texture {
     }
 
     /// Bilinear sample with normalised coordinates (`v` measured from the top).
+    ///
+    /// The cube sampler is the hottest loop in the software backdrop, so this
+    /// skips the alpha channel and the per-texel tuple plumbing of
+    /// [`Texture::bilinear_texel`]. The arithmetic and the clamping are the
+    /// same, so the result is unchanged.
     #[inline]
     pub fn sample_uv(&self, u: f32, v: f32) -> [f32; 3] {
-        let (r, g, b, _) =
-            self.bilinear_texel(u * self.width as f32 - 0.5, v * self.height as f32 - 0.5);
-        [r, g, b]
+        let x = u * self.width as f32 - 0.5;
+        let y = v * self.height as f32 - 0.5;
+        let x0 = x.floor();
+        let y0 = y.floor();
+        let fx = x - x0;
+        let fy = y - y0;
+        let last_x = self.width as i32 - 1;
+        let last_y = self.height as i32 - 1;
+        let xi = (x0 as i32).clamp(0, last_x) as usize;
+        let xj = (x0 as i32 + 1).clamp(0, last_x) as usize;
+        let yi = (y0 as i32).clamp(0, last_y) as usize;
+        let yj = (y0 as i32 + 1).clamp(0, last_y) as usize;
+        let stride = self.width as usize;
+        let data = &self.data;
+        let c00 = data[yi * stride + xi];
+        let c10 = data[yi * stride + xj];
+        let c01 = data[yj * stride + xi];
+        let c11 = data[yj * stride + xj];
+        let mix = |shift: u32| {
+            let p00 = ((c00 >> shift) & 0xFF) as f32;
+            let p10 = ((c10 >> shift) & 0xFF) as f32;
+            let p01 = ((c01 >> shift) & 0xFF) as f32;
+            let p11 = ((c11 >> shift) & 0xFF) as f32;
+            let top = p00 + (p10 - p00) * fx;
+            let bottom = p01 + (p11 - p01) * fx;
+            top + (bottom - top) * fy
+        };
+        [mix(16), mix(8), mix(0)]
     }
 
     /// Bilinear sample that wraps in `u`. A cube boundary can produce `u = 0`
@@ -195,30 +225,75 @@ pub struct PanoramaSet {
 
 /// Pack paths that make up the GUI chrome. Preloaded together so the first
 /// frame after a pack change does not decode one texture at a time.
-const GUI_TEXTURES: [&str; 11] = [
-    "textures/gui/widgets.png",
-    "textures/gui/slider.png",
-    "textures/gui/accessibility.png",
+const GUI_TEXTURES: [&str; 35] = [
+    "textures/gui/sprites/widget/button.png",
+    "textures/gui/sprites/widget/button_highlighted.png",
+    "textures/gui/sprites/widget/button_disabled.png",
+    "textures/gui/sprites/widget/slider.png",
+    "textures/gui/sprites/widget/slider_handle.png",
+    "textures/gui/sprites/widget/slider_handle_highlighted.png",
+    "textures/gui/sprites/transferable_list/select.png",
+    "textures/gui/sprites/transferable_list/select_highlighted.png",
+    "textures/gui/sprites/transferable_list/unselect.png",
+    "textures/gui/sprites/transferable_list/unselect_highlighted.png",
+    "textures/gui/sprites/transferable_list/move_up.png",
+    "textures/gui/sprites/transferable_list/move_up_highlighted.png",
+    "textures/gui/sprites/transferable_list/move_down.png",
+    "textures/gui/sprites/transferable_list/move_down_highlighted.png",
     "textures/gui/header_separator.png",
     "textures/gui/footer_separator.png",
     "textures/gui/title/minecraft.png",
     "textures/gui/title/edition.png",
-    "textures/gui/resource_packs.png",
     "textures/misc/unknown_pack.png",
     "textures/gui/menu_background.png",
     "textures/gui/menu_list_background.png",
+    "textures/gui/sprites/widget/tab.png",
+    "textures/gui/sprites/widget/tab_selected.png",
+    "textures/gui/sprites/widget/tab_highlighted.png",
+    "textures/gui/sprites/widget/tab_selected_highlighted.png",
+    "textures/gui/sprites/widget/text_field.png",
+    "textures/gui/sprites/widget/text_field_highlighted.png",
+    "textures/gui/sprites/widget/checkbox.png",
+    "textures/gui/sprites/widget/checkbox_highlighted.png",
+    "textures/gui/sprites/widget/checkbox_selected.png",
+    "textures/gui/sprites/widget/checkbox_selected_highlighted.png",
+    "textures/gui/sprites/friends/friends.png",
+    "textures/gui/sprites/icon/language.png",
+    "textures/gui/sprites/icon/accessibility.png",
+    "textures/gui/sprites/icon/trial_available.png",
 ];
 
-/// Folder name of the default (unversioned) panorama set.
-pub const DEFAULT_PANORAMA_SET: &str = "1.20.1";
+/// Folder name of the default (unversioned) panorama set: the folder-less
+/// faces are the current release's own.
+pub const DEFAULT_PANORAMA_SET: &str = crate::assets::download::VERSION;
 
-/// A pack's tiled menu backdrop.
-pub struct Backdrop {
-    pub texture: Arc<Texture>,
-    /// True for `options_background.png`, which vanilla 1.20.1 draws at 25 %
-    /// brightness (`Screen.renderDirtBackground`). `menu_background.png` is
-    /// blitted as-is, because 1.20.5+ packs already ship it darkened.
-    pub dim: bool,
+/// `PressableWidget`'s three nine-slice button sprites (`widget/button*`, each
+/// 200x20 with a 3 px border, 1 px for the disabled one).
+pub struct Buttons {
+    pub normal: Arc<Texture>,
+    pub highlighted: Arc<Texture>,
+    pub disabled: Arc<Texture>,
+}
+
+/// `AbstractSliderButton`'s sprite pair: the 200x20 groove and the 8x20 handle,
+/// which has its own hovered art since 1.20.2.
+pub struct Sliders {
+    pub track: Arc<Texture>,
+    pub handle: Arc<Texture>,
+    pub handle_highlighted: Arc<Texture>,
+}
+
+/// The pack screen's arrow cells (`transferable_list/*`), one 32x32 sprite per
+/// action and list side. Vanilla draws each whole over the row's 32 px icon.
+pub struct PackIcons {
+    pub select: Arc<Texture>,
+    pub select_highlighted: Arc<Texture>,
+    pub unselect: Arc<Texture>,
+    pub unselect_highlighted: Arc<Texture>,
+    pub move_up: Arc<Texture>,
+    pub move_up_highlighted: Arc<Texture>,
+    pub move_down: Arc<Texture>,
+    pub move_down_highlighted: Arc<Texture>,
 }
 
 pub struct Assets {
@@ -228,26 +303,40 @@ pub struct Assets {
     pub packs: Packs,
     /// Project root containing `assets/`.
     pub root: PathBuf,
-    pub widgets: Arc<Texture>,
-    /// Vanilla `gui/slider.png`: dark track and light handle sprites.
-    pub slider: Arc<Texture>,
-    pub accessibility: Arc<Texture>,
+    pub buttons: Buttons,
+    pub sliders: Sliders,
+    pub pack_icons: PackIcons,
+    /// 26.3 title-screen icon sprites: `gui/sprites/friends/friends.png`,
+    /// `gui/sprites/icon/language.png` and `gui/sprites/icon/accessibility.png`.
+    pub icon_friends: Arc<Texture>,
+    pub icon_language: Arc<Texture>,
+    pub icon_accessibility: Arc<Texture>,
+    /// `icon/trial_available.png`: the Realms button's animated 8x8 diamond,
+    /// six frames of 8x8 stacked in the file.
+    pub trial_available: Arc<Texture>,
+
     /// 1.21 submenu chrome: the list section's wash and its 2 px separators.
     pub header_separator: Arc<Texture>,
     pub footer_separator: Arc<Texture>,
     pub menu_background: Arc<Texture>,
     pub menu_list_background: Arc<Texture>,
+    /// 26.3 `MenuTabBar`'s 130x24 nine-slice tab sprites: plain, selected,
+    /// hovered, and selected+hovered.
+    pub tab: Arc<Texture>,
+    pub tab_selected: Arc<Texture>,
+    pub tab_highlighted: Arc<Texture>,
+    pub tab_selected_highlighted: Arc<Texture>,
+    pub text_field: Arc<Texture>,
+    pub text_field_highlighted: Arc<Texture>,
+    /// `Checkbox`'s 20x20 sprites: plain, hovered, selected, selected+hovered.
+    pub checkbox: Arc<Texture>,
+    pub checkbox_highlighted: Arc<Texture>,
+    pub checkbox_selected: Arc<Texture>,
+    pub checkbox_selected_highlighted: Arc<Texture>,
     pub logo: Arc<Texture>,
     pub edition: Arc<Texture>,
-    /// `gui/resource_packs.png`: the pack-selection arrow sprites.
-    pub resource_packs: Arc<Texture>,
     /// `misc/unknown_pack.png`: icon for packs without `pack.png`.
     pub unknown_pack: Arc<Texture>,
-    /// The menu backdrop of a pack that brings UI art of its own: those packs
-    /// want a tiled background instead of the panorama (Programmer Art keeps
-    /// the dirt, High Contrast overrides it with black). Panorama-only packs
-    /// leave this `None`.
-    pub backdrop: Option<Backdrop>,
     pub white: Arc<Texture>,
     /// Title panorama set names from the installed client versions, 1.20.1
     /// first. The faces are decoded on first use and cached in
@@ -274,18 +363,30 @@ pub struct Assets {
 
 /// Everything that has to be re-resolved when the pack stack changes.
 struct Resolved {
-    widgets: Arc<Texture>,
-    slider: Arc<Texture>,
-    accessibility: Arc<Texture>,
+    buttons: Buttons,
+    sliders: Sliders,
+    pack_icons: PackIcons,
+    icon_friends: Arc<Texture>,
+    icon_language: Arc<Texture>,
+    icon_accessibility: Arc<Texture>,
+    trial_available: Arc<Texture>,
     header_separator: Arc<Texture>,
     footer_separator: Arc<Texture>,
     menu_background: Arc<Texture>,
     menu_list_background: Arc<Texture>,
+    tab: Arc<Texture>,
+    tab_selected: Arc<Texture>,
+    tab_highlighted: Arc<Texture>,
+    tab_selected_highlighted: Arc<Texture>,
+    text_field: Arc<Texture>,
+    text_field_highlighted: Arc<Texture>,
+    checkbox: Arc<Texture>,
+    checkbox_highlighted: Arc<Texture>,
+    checkbox_selected: Arc<Texture>,
+    checkbox_selected_highlighted: Arc<Texture>,
     logo: Arc<Texture>,
     edition: Arc<Texture>,
-    resource_packs: Arc<Texture>,
     unknown_pack: Arc<Texture>,
-    backdrop: Option<Backdrop>,
     panorama_sets: Vec<PanoramaSet>,
     font: Font,
 }
@@ -325,18 +426,31 @@ impl Assets {
             textures,
             packs,
             root: root.to_path_buf(),
-            widgets: resolved.widgets,
-            slider: resolved.slider,
-            accessibility: resolved.accessibility,
+            buttons: resolved.buttons,
+            sliders: resolved.sliders,
+            pack_icons: resolved.pack_icons,
+            icon_friends: resolved.icon_friends,
+            icon_language: resolved.icon_language,
+            icon_accessibility: resolved.icon_accessibility,
+            trial_available: resolved.trial_available,
+
             header_separator: resolved.header_separator,
             footer_separator: resolved.footer_separator,
             menu_background: resolved.menu_background,
             menu_list_background: resolved.menu_list_background,
+            tab: resolved.tab,
+            tab_selected: resolved.tab_selected,
+            tab_highlighted: resolved.tab_highlighted,
+            tab_selected_highlighted: resolved.tab_selected_highlighted,
+            text_field: resolved.text_field,
+            text_field_highlighted: resolved.text_field_highlighted,
+            checkbox: resolved.checkbox,
+            checkbox_highlighted: resolved.checkbox_highlighted,
+            checkbox_selected: resolved.checkbox_selected,
+            checkbox_selected_highlighted: resolved.checkbox_selected_highlighted,
             logo: resolved.logo,
             edition: resolved.edition,
-            resource_packs: resolved.resource_packs,
             unknown_pack: resolved.unknown_pack,
-            backdrop: resolved.backdrop,
             white: Arc::new(software::white_texture()),
             panorama_sets: resolved.panorama_sets,
             panorama_cache: Mutex::new(HashMap::new()),
@@ -353,18 +467,34 @@ impl Assets {
     /// panoramas are included, because a pack may override them too.
     pub fn reload_textures(&mut self) -> Result<(), String> {
         let resolved = resolve(&self.textures, &self.root)?;
-        self.widgets = resolved.widgets;
-        self.slider = resolved.slider;
-        self.accessibility = resolved.accessibility;
+        self.buttons = resolved.buttons;
+        self.sliders = resolved.sliders;
+        self.pack_icons = resolved.pack_icons;
+        // The title's icon buttons are pack art too: High Contrast swaps all
+        // three sprites, so they have to follow a pack change like any other
+        // texture.
+        self.icon_friends = resolved.icon_friends;
+        self.icon_language = resolved.icon_language;
+        self.icon_accessibility = resolved.icon_accessibility;
+        self.trial_available = resolved.trial_available;
+
         self.header_separator = resolved.header_separator;
         self.footer_separator = resolved.footer_separator;
         self.menu_background = resolved.menu_background;
         self.menu_list_background = resolved.menu_list_background;
+        self.tab = resolved.tab;
+        self.tab_selected = resolved.tab_selected;
+        self.tab_highlighted = resolved.tab_highlighted;
+        self.tab_selected_highlighted = resolved.tab_selected_highlighted;
+        self.text_field = resolved.text_field;
+        self.text_field_highlighted = resolved.text_field_highlighted;
+        self.checkbox = resolved.checkbox;
+        self.checkbox_highlighted = resolved.checkbox_highlighted;
+        self.checkbox_selected = resolved.checkbox_selected;
+        self.checkbox_selected_highlighted = resolved.checkbox_selected_highlighted;
         self.logo = resolved.logo;
         self.edition = resolved.edition;
-        self.resource_packs = resolved.resource_packs;
         self.unknown_pack = resolved.unknown_pack;
-        self.backdrop = resolved.backdrop;
         self.panorama_sets = resolved.panorama_sets;
         // Faces only need re-decoding when the packs that *provide* them
         // changed. Toggling a pack that does not ship a panorama (any UI pack,
@@ -456,10 +586,21 @@ impl Assets {
     }
 
     pub fn pack_description<'a>(&'a self, pack: &'a Pack) -> Cow<'a, str> {
-        match pack.description_key {
+        let description: Cow<'a, str> = match pack.description_key {
             Some(key) => Cow::Owned(self.text(key)),
-            None => Cow::Borrowed(&pack.description),
+            None => Cow::Borrowed(pack.description.as_str()),
+        };
+        // `PackSource.BUILTIN` decorates a description with the source name
+        // (`pack.nameAndSource` = "%s (%s)"), which is why the game's own
+        // packs read "... (built-in)".
+        if pack.builtin {
+            return Cow::Owned(format!(
+                "{} ({})",
+                description,
+                self.text("pack.source.builtin")
+            ));
         }
+        description
     }
 
     /// Pack ids that supply the title panorama faces, lowest priority first.
@@ -536,45 +677,70 @@ fn load_sounds(textures: &TextureManager) -> SoundEvents {
 
 fn resolve(textures: &Arc<TextureManager>, root: &Path) -> Result<Resolved, String> {
     textures.preload(&GUI_TEXTURES);
-    // A pack that replaces the widget sheet (or the options background itself)
-    // is a UI pack: vanilla draws those screens over the tiled
-    // `options_background.png` rather than the panorama. Programmer Art brings
-    // the old widgets and therefore keeps the dirt; High Contrast ships a black
-    // `options_background.png`. A panorama-only pack leaves the panorama alone.
-    let backdrop = if textures.has_override("textures/gui/menu_background.png") {
-        // 1.20.5+ packs replace the screen background outright, and vanilla
-        // blits `menu_background.png` as-is. High Contrast ships an opaque
-        // black one, which is what makes its menus pure black; Programmer
-        // Art's is already the darkened dirt, so dimming it again would be
-        // far darker than the game.
-        textures
-            .texture("textures/gui/menu_background.png")
-            .map(|texture| Backdrop { texture, dim: false })
-    } else if textures.has_override("textures/gui/widgets.png")
-        || textures.has_override("textures/gui/options_background.png")
-    {
-        // The 1.20.1 path: `Screen.renderDirtBackground` multiplies
-        // `options_background.png` by 0.25.
-        textures
-            .texture("textures/gui/options_background.png")
-            .map(|texture| Backdrop { texture, dim: true })
-    } else {
-        None
-    };
     let panorama_sets = find_panorama_sets(root);
+    let texture = |path: &str| textures.texture_required(path);
+    let buttons = Buttons {
+        normal: texture("textures/gui/sprites/widget/button.png")?,
+        highlighted: texture("textures/gui/sprites/widget/button_highlighted.png")?,
+        disabled: texture("textures/gui/sprites/widget/button_disabled.png")?,
+    };
+    let sliders = Sliders {
+        track: texture("textures/gui/sprites/widget/slider.png")?,
+        handle: texture("textures/gui/sprites/widget/slider_handle.png")?,
+        handle_highlighted: texture(
+            "textures/gui/sprites/widget/slider_handle_highlighted.png",
+        )?,
+    };
+    let pack_icons = PackIcons {
+        select: texture("textures/gui/sprites/transferable_list/select.png")?,
+        select_highlighted: texture(
+            "textures/gui/sprites/transferable_list/select_highlighted.png",
+        )?,
+        unselect: texture("textures/gui/sprites/transferable_list/unselect.png")?,
+        unselect_highlighted: texture(
+            "textures/gui/sprites/transferable_list/unselect_highlighted.png",
+        )?,
+        move_up: texture("textures/gui/sprites/transferable_list/move_up.png")?,
+        move_up_highlighted: texture(
+            "textures/gui/sprites/transferable_list/move_up_highlighted.png",
+        )?,
+        move_down: texture("textures/gui/sprites/transferable_list/move_down.png")?,
+        move_down_highlighted: texture(
+            "textures/gui/sprites/transferable_list/move_down_highlighted.png",
+        )?,
+    };
     Ok(Resolved {
-        widgets: textures.texture_required(GUI_TEXTURES[0])?,
-        slider: textures.texture_required(GUI_TEXTURES[1])?,
-        accessibility: textures.texture_required(GUI_TEXTURES[2])?,
-        header_separator: textures.texture_required(GUI_TEXTURES[3])?,
-        footer_separator: textures.texture_required(GUI_TEXTURES[4])?,
-        menu_background: textures.texture_required(GUI_TEXTURES[9])?,
-        menu_list_background: textures.texture_required(GUI_TEXTURES[10])?,
-        logo: textures.texture_required(GUI_TEXTURES[5])?,
-        edition: textures.texture_required(GUI_TEXTURES[6])?,
-        resource_packs: textures.texture_required(GUI_TEXTURES[7])?,
-        unknown_pack: textures.texture_required(GUI_TEXTURES[8])?,
-        backdrop,
+        buttons,
+        sliders,
+        pack_icons,
+        icon_friends: texture("textures/gui/sprites/friends/friends.png")?,
+        icon_language: texture("textures/gui/sprites/icon/language.png")?,
+        icon_accessibility: texture("textures/gui/sprites/icon/accessibility.png")?,
+        trial_available: texture("textures/gui/sprites/icon/trial_available.png")?,
+
+        header_separator: texture("textures/gui/header_separator.png")?,
+        footer_separator: texture("textures/gui/footer_separator.png")?,
+        menu_background: texture("textures/gui/menu_background.png")?,
+        menu_list_background: texture("textures/gui/menu_list_background.png")?,
+        tab: texture("textures/gui/sprites/widget/tab.png")?,
+        tab_selected: texture("textures/gui/sprites/widget/tab_selected.png")?,
+        tab_highlighted: texture("textures/gui/sprites/widget/tab_highlighted.png")?,
+        tab_selected_highlighted: texture(
+            "textures/gui/sprites/widget/tab_selected_highlighted.png",
+        )?,
+        text_field: texture("textures/gui/sprites/widget/text_field.png")?,
+        text_field_highlighted: texture(
+            "textures/gui/sprites/widget/text_field_highlighted.png",
+        )?,
+        checkbox: texture("textures/gui/sprites/widget/checkbox.png")?,
+        checkbox_highlighted: texture("textures/gui/sprites/widget/checkbox_highlighted.png")?,
+        checkbox_selected: texture("textures/gui/sprites/widget/checkbox_selected.png")?,
+        checkbox_selected_highlighted: texture(
+            "textures/gui/sprites/widget/checkbox_selected_highlighted.png",
+        )?,
+        logo: texture("textures/gui/title/minecraft.png")?,
+        edition: texture("textures/gui/title/edition.png")?,
+        unknown_pack: texture("textures/misc/unknown_pack.png")?,
         panorama_sets,
         font: Font::load(textures)?,
     })

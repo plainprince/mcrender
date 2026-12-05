@@ -172,34 +172,73 @@ pub fn save_cache(
 pub const BLUR_CACHE_FILES: usize = 4;
 
 /// Delete all but the `keep` most recently written blur files in `dir`.
+/// Write-and-rename temporaries left behind by a killed run are removed too,
+/// so an interrupted blur cannot keep a 30 MB file forever.
 /// Returns how many files were removed.
 pub fn prune_cache(dir: &std::path::Path, keep: usize) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
-    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_str()?;
-            if !name.starts_with("blur-") || !name.ends_with(".bin") {
-                return None;
-            }
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            Some((modified, path))
-        })
-        .collect();
-    if files.len() <= keep {
-        return 0;
-    }
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     let mut removed = 0;
-    for (_, path) in files.into_iter().skip(keep) {
-        if std::fs::remove_file(&path).is_ok() {
-            removed += 1;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("blur-") {
+            continue;
+        }
+        if name.contains(".tmp-") {
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            if temporary_is_stale(&path, modified) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        if !name.ends_with(".bin") {
+            continue;
+        }
+        if let Some(modified) = entry.metadata().and_then(|m| m.modified()).ok() {
+            files.push((modified, path));
+        }
+    }
+    if files.len() > keep {
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in files.into_iter().skip(keep) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
         }
     }
     removed
+}
+
+/// Whether a `blur-*.tmp-*` file is a leftover rather than a write that is
+/// still running. `save_cache` names the temporary after its process, so on
+/// Linux a nonexistent process means nobody can finish that rename.
+fn temporary_is_stale(
+    path: &std::path::Path,
+    modified: Option<std::time::SystemTime>,
+) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(pid) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once(".tmp-"))
+            .and_then(|(_, pid)| pid.parse::<u32>().ok())
+        {
+            return pid != std::process::id()
+                && !std::path::Path::new(&format!("/proc/{pid}")).exists();
+        }
+    }
+    // Without a process table, only remove a temporary that has been around
+    // long enough that no writer can still be using it.
+    modified
+        .and_then(|modified| modified.elapsed().ok())
+        .map(|age| age.as_secs() > 3600)
+        .unwrap_or(false)
 }
 
 /// A baked blur chain: two cubemaps whose angular blur differs by a factor of
@@ -562,10 +601,41 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        blur_equirect, blurred_cubemap, face_direction, EQUIRECT_HEIGHT, EQUIRECT_WIDTH,
+        blur_equirect, blurred_cubemap, face_direction, prune_cache, EQUIRECT_HEIGHT,
+        EQUIRECT_WIDTH,
     };
     use crate::assets::Texture;
     use crate::gui::panorama::cube_coords;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prune_cache_drops_old_bakes_and_dead_temporaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "mcrender-prune-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 1..=5 {
+            std::fs::write(dir.join(format!("blur-{index}.bin")), b"x").unwrap();
+        }
+        // A write-and-rename temporary whose process is gone. A killed run
+        // otherwise keeps its ~30 MB file forever.
+        std::fs::write(dir.join("blur-9.tmp-4294967295"), b"x").unwrap();
+        // Files that are not blur cache entries are never touched.
+        std::fs::write(dir.join("options.txt"), b"x").unwrap();
+        let removed = prune_cache(&dir, 4);
+        assert_eq!(removed, 2, "one old bake and the dead temporary");
+        assert!(!dir.join("blur-9.tmp-4294967295").exists());
+        assert!(dir.join("options.txt").exists());
+        let baked = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".bin"))
+            .count();
+        assert_eq!(baked, 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn face_direction_inverts_cube_coords() {

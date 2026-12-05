@@ -421,9 +421,16 @@ mod tests {
             return;
         }
         let assets = crate::assets::Assets::load(root).expect("assets");
-        let bytes = assets
-            .sound_bytes("music/menu/menu1")
-            .expect("the menu track is downloaded");
+        // Take whichever menu track this game version ships, rather than a
+        // hard-coded file name: the set of menu tracks changes between
+        // releases.
+        let entry = assets
+            .sounds
+            .entries("music.menu")
+            .iter()
+            .find(|entry| assets.sound_bytes(&entry.name).is_some())
+            .expect("a menu track is downloaded");
+        let bytes = assets.sound_bytes(&entry.name).expect("track bytes");
         let volumes: [AtomicU32; Category::COUNT] =
             std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits()));
         let mut voice = Voice::new(bytes, Category::Music.index(), 1.0, 1.0, true)

@@ -158,10 +158,11 @@ fn render_into_aspect_passes(
 const MIN_ROWS_PER_WORKER: usize = 16;
 
 fn panorama_workers(height: usize) -> usize {
+    // One band per core: the work is a pure per-pixel map, so every core the
+    // process can get shortens the backdrop by its share.
     std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1)
-        .min(8)
         .min(height / MIN_ROWS_PER_WORKER)
         .max(1)
 }

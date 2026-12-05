@@ -1,0 +1,87 @@
+{
+  "_comment": "Rects are GUI pixels (`w`/`h` are the GUI size) and are scaled by the capture's GUI scale. Keep expressions simple: + - * / and w/h only. Both sections gate: the thresholds are tight enough that a one-pixel layout slip on a button, tab or field fails the run, and only the panorama's own resampling (a GPU bilinear pass in vanilla, a software one here) stays under them.",
+  "title": {
+    "bad_pixel_delta": 8,
+    "max_mean_abs": 0.6,
+    "max_bad_pct": 1.0,
+    "max_worst_region": 25.0,
+    "ignore": [
+      {
+        "name": "splash",
+        "rect": ["w/2-10", 24, 260, 76],
+        "why": "The splash line is picked at random from each version's splashes.txt and bobs with wall-clock time; mcrender pins one entry with --splash 0. Vanilla draws it from w/2+123 rotated, so the box covers the whole rotated line (best seen spanning GUI 468..594, y 35..90 on a 821x894 screen)."
+      },
+      {
+        "name": "branding-left",
+        "rect": [0, "h-24", "w/2", 24],
+        "why": "mcrender deliberately brands itself `Minecraft: Rust Edition Alpha` instead of `Minecraft 26.3`."
+      },
+      {
+        "name": "copyright",
+        "rect": ["w/2", "h-24", "w/2", 24],
+        "why": "The project's GPL notice replaces Mojang's copyright line."
+      },
+      {
+        "name": "realms-diamond",
+        "rect": ["w/2+84", "h/4+100", 14, 12],
+        "why": "RealmsNotifications draws `icon/trial_available` at the Realms button's right edge only while a live Realms connection reports news. This build has no Realms, so the animated diamond is always on while vanilla's offline capture has nothing there."
+      },
+      {
+        "name": "top-right-toast",
+        "rect": ["w-170", 0, 170, 40],
+        "why": "Offline launches can show `Realms is unavailable` / music toasts that vanilla only has because it owns an online account."
+      }
+    ],
+    "regions": [
+      {
+        "name": "panorama",
+        "rect": [0, 0, "w", "h"]
+      },
+      {
+        "name": "logo",
+        "rect": ["w/2-128", 30, 256, 44]
+      },
+      {
+        "name": "edition-badge",
+        "rect": ["w/2-64", 67, 128, 14]
+      },
+      {
+        "name": "menu-buttons",
+        "rect": ["w/2-100", "h/4+48", 200, 104]
+      },
+      {
+        "name": "options-row",
+        "rect": ["w/2-124", "h/4+132", 248, 20],
+        "why": "The band where 26.3's centred icon row (j+72) meets Options/Quit (j+96). It caught the old 1.20.1 layout, which put two icons beside Options/Quit at j+84; keeping it region-gated stops that regression from coming back."
+      },
+      {
+        "name": "footer",
+        "rect": [0, "h-24", "w", 24]
+      }
+    ]
+  },
+  "screen": {
+    "bad_pixel_delta": 8,
+    "max_mean_abs": 1.5,
+    "max_bad_pct": 2.5,
+    "max_worst_region": 40.0,
+    "ignore": [
+      {
+        "name": "branding-left",
+        "rect": [0, "h-24", "w/2", 24],
+        "why": "Renderer branding replaces the version string in the corner."
+      },
+      {
+        "name": "copyright",
+        "rect": ["w/2", "h-24", "w/2", 24],
+        "why": "The project's GPL notice replaces Mojang's copyright line."
+      },
+      {
+        "name": "top-right-toast",
+        "rect": ["w-170", 0, 170, 40],
+        "why": "Offline launches can show toasts vanilla only has on an online account."
+      }
+    ],
+    "regions": []
+  }
+}

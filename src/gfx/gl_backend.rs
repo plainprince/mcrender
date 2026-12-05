@@ -649,25 +649,15 @@ impl GlSurface {
         self.mode.name()
     }
 
-    /// Present the last drawn frame.
-    pub fn present(&mut self) -> Result<(), String> {
-        if std::env::var_os("SPLIT").is_none() {
-            return Ok(());
-        }
-        self.surface
-            .swap_buffers(&self.context)
-            .map_err(|err| format!("swap buffers: {err}"))
-    }
-
     pub fn set_vsync(&mut self, enabled: bool) -> Result<(), String> {
         let interval = if enabled {
             SwapInterval::Wait(NonZeroU32::new(1).unwrap())
         } else {
             SwapInterval::DontWait
         };
-        let result = self.surface.set_swap_interval(&self.context, interval);
-        eprintln!("[vsync] set {enabled}: {result:?}");
-        result.map_err(|err| format!("{err}"))
+        self.surface
+            .set_swap_interval(&self.context, interval)
+            .map_err(|err| format!("{err}"))
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -690,8 +680,10 @@ impl GlSurface {
         self.capture.take()
     }
 
+    /// Draw the frame into the back buffer. Presentation is separate:
+    /// `present` swaps the finished frame, so the display server can consume
+    /// frames on its own clock without stalling the frame loop.
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
-        let t0 = std::time::Instant::now();
         self.resize(frame.width, frame.height);
         let width = self.width as i32;
         let height = self.height as i32;
@@ -706,39 +698,25 @@ impl GlSurface {
         // mutably for texture uploads; it goes back with its capacity after.
         let mut mesh = std::mem::take(&mut self.mesh);
         mesh.rebuild(frame);
-        let t1 = std::time::Instant::now();
         match self.mode {
             Mode::Fixed => self.render_fixed(&mesh),
             _ => self.render_glsl(&mesh)?,
         }
         self.mesh = mesh;
-        let t2 = std::time::Instant::now();
 
         if self.capture_pending {
             self.gl_capture(width, height);
             self.capture_pending = false;
         }
-        if std::env::var_os("NOSWAP").is_some() || std::env::var_os("SPLIT").is_some() {
-            return Ok(());
-        }
-        let t3 = std::time::Instant::now();
-        if std::env::var_os("FINISH").is_some() {
-            unsafe { self.gl.finish() };
-            eprintln!("[finish] {:.2} ms  (draw-to-finish {:.2})", t3.elapsed().as_secs_f32() * 1000.0, (t3 - t0).as_secs_f32() * 1000.0);
-        }
+        Ok(())
+    }
+
+    /// Swap the drawn back buffer into the window. A slow display server
+    /// blocks here, never in the frame loop.
+    pub fn present(&mut self) -> Result<(), String> {
         self.surface
             .swap_buffers(&self.context)
-            .map_err(|err| format!("swap buffers: {err}"))?;
-        let total = t0.elapsed().as_secs_f32() * 1000.0;
-        if total > 8.0 {
-            eprintln!(
-                "[frame] total {total:.1} ms  rebuild {:.1}  draws {:.1}  swap {:.1}",
-                (t1 - t0).as_secs_f32() * 1000.0,
-                (t2 - t1).as_secs_f32() * 1000.0,
-                (t2.elapsed()).as_secs_f32() * 1000.0
-            );
-        }
-        Ok(())
+            .map_err(|err| format!("swap buffers: {err}"))
     }
 
     fn render_glsl(&mut self, mesh: &Mesh) -> Result<(), String> {
@@ -1144,7 +1122,6 @@ impl GlSurface {
                 return Ok((texture.clone(), *cell, half.clone()));
             }
         }
-        eprintln!("[atlas] miss re-upload");
         let (texture, cell) = self.upload_face_atlas(&chain.faces)?;
         let half = match &chain.half_blur {
             Some(faces) => Some(self.upload_face_atlas(faces)?),

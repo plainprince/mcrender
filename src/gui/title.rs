@@ -1,10 +1,10 @@
-//! Minecraft 1.20.1 title screen.
-//!
-//! Geometry is taken from the decompiled `TitleScreen`/`LogoRenderer`/
-//! `SplashTextRenderer` classes:
+//! Title screen, following 26.3's `TitleScreen`/`LogoRenderer`/
+//! `SplashTextRenderer` geometry:
 //!
 //! * `j = height / 4 + 48`, buttons are 200x20 at `j`, `j+24`, `j+48`
-//! * options / quit are 98x20 at `j+84`, with 20x20 icon buttons on either side
+//! * a centred row of three 20x20 icon buttons (friends, language,
+//!   accessibility) at `j+72`, 4 px apart
+//! * options / quit are 98x20 at `j+96`
 //! * logo: 256x44 at `(width/2 - 128, 30)`, edition overlay at `(width/2 - 64, 67)`
 //! * splash text: centred at `(width/2 + 123, 69)`, rotated -20 degrees
 //! * version bottom-left at (2, height-10), copyright bottom-right
@@ -12,19 +12,20 @@
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use crate::assets::Assets;
+use crate::assets::{Assets, Texture};
 use crate::gfx::{Filter, Frame, Painter, PanoramaFaces};
 use crate::gui::panorama::Panorama;
 use crate::gui::widget::{self, ButtonState};
 use crate::gui::{Rect, Ui};
 
 /// Tab order of the title widgets, matching the order `init` adds them.
-const FOCUS_ORDER: [Action; 7] = [
+const FOCUS_ORDER: [Action; 8] = [
     Action::Singleplayer,
     Action::Multiplayer,
     Action::Realms,
     Action::Options,
     Action::Quit,
+    Action::Friends,
     Action::Language,
     Action::Accessibility,
 ];
@@ -44,6 +45,8 @@ pub enum Action {
     Realms,
     Options,
     Quit,
+    /// 26.3's friends list; the renderer has no online friends yet.
+    Friends,
     Language,
     Accessibility,
     Credits,
@@ -55,6 +58,7 @@ pub struct Layout {
     pub realms: Rect,
     pub options: Rect,
     pub quit: Rect,
+    pub friends: Rect,
     pub language: Rect,
     pub accessibility: Rect,
     pub copyright: Rect,
@@ -78,10 +82,14 @@ impl Layout {
             singleplayer: Rect::new(center - 100, top, BUTTON_WIDTH, BUTTON_HEIGHT),
             multiplayer: Rect::new(center - 100, top + 24, BUTTON_WIDTH, BUTTON_HEIGHT),
             realms: Rect::new(center - 100, top + 48, BUTTON_WIDTH, BUTTON_HEIGHT),
-            options: Rect::new(center - 100, top + 84, 98, BUTTON_HEIGHT),
-            quit: Rect::new(center + 2, top + 84, 98, BUTTON_HEIGHT),
-            language: Rect::new(center - 124, top + 84, 20, 20),
-            accessibility: Rect::new(center + 104, top + 84, 20, 20),
+            options: Rect::new(center - 100, top + 96, 98, BUTTON_HEIGHT),
+            quit: Rect::new(center + 2, top + 96, 98, BUTTON_HEIGHT),
+            // Three 20x20 buttons, 4 px apart, centred above Options/Quit.
+            // `TitleScreen.init` returns the last menu button's y (j + 48),
+            // adds 24 for this row and another 24 for Options/Quit.
+            friends: Rect::new(center - 34, top + 72, 20, 20),
+            language: Rect::new(center - 10, top + 72, 20, 20),
+            accessibility: Rect::new(center + 14, top + 72, 20, 20),
             copyright: Rect::new(
                 ui.width - copyright_width - 2,
                 copyright_y,
@@ -216,6 +224,8 @@ impl TitleScreen {
         ui: Ui,
         mouse: (i32, i32),
         fov_degrees: f32,
+        splash_visible: bool,
+        monochrome: bool,
     ) {
         let center = ui.width / 2;
         {
@@ -231,23 +241,37 @@ impl TitleScreen {
             let focused = |action: Action| self.focus == Some(action);
 
             // Logo and "Java Edition" badge. Both textures carry `blur: true`
-            // in their .mcmeta, so they use linear filtering.
+            // in their .mcmeta, so they use linear filtering. "Monochrome
+            // Logo" drops their colour first, like the accessibility option
+            // does to vanilla's logo art.
+            let logo = if monochrome {
+                greyscale(&assets.logo)
+            } else {
+                assets.logo.clone()
+            };
+            let edition = if monochrome {
+                greyscale(&assets.edition)
+            } else {
+                assets.edition.clone()
+            };
             painter.rect(
-                &assets.logo,
+                &logo,
                 Rect::new(center - 128, 30, 256, 44),
                 [0.0, 0.0, 1024.0, 176.0],
                 WHITE,
                 Filter::Linear,
             );
             painter.rect(
-                &assets.edition,
+                &edition,
                 Rect::new(center - 64, 67, 128, 14),
                 [0.0, 0.0, 512.0, 56.0],
                 WHITE,
                 Filter::Linear,
             );
 
-            self.draw_splash(&mut painter, assets, ui);
+            if splash_visible {
+                self.draw_splash(&mut painter, assets, ui);
+            }
 
             assets.font.draw(
                 &mut painter,
@@ -281,20 +305,49 @@ impl TitleScreen {
                 let state = state_for(rect, mouse, focused(action));
                 widget::button(&mut painter, assets, rect, &label, state);
             }
-            widget::icon_button(
+            // `RealmsNotifications`' indicator on the Realms button: the
+            // game's own `icon/trial_available` sprite — an 8x8 purple diamond
+            // with a travelling shine, six frames of 8x8 stacked in the file —
+            // drawn at the button's right edge. 26.3 only shows the indicators
+            // while a live Realms connection reports news; this build has no
+            // Realms at all, so the diamond is always on.
+            let frame = realms_diamond_frame(self.elapsed_ms);
+            painter.rect(
+                &assets.trial_available,
+                Rect::new(
+                    layout.realms.x + layout.realms.w - 13,
+                    layout.realms.y + 6,
+                    REALMS_DIAMOND_PX,
+                    REALMS_DIAMOND_PX,
+                ),
+                [
+                    0.0,
+                    (frame * REALMS_DIAMOND_PX as usize) as f32,
+                    REALMS_DIAMOND_PX as f32,
+                    REALMS_DIAMOND_PX as f32,
+                ],
+                WHITE,
+                Filter::Nearest,
+            );
+            widget::sprite_icon_button(
                 &mut painter,
+                assets,
+                layout.friends,
+                &assets.icon_friends,
+                state_for(layout.friends, mouse, focused(Action::Friends)),
+            );
+            widget::sprite_icon_button(
+                &mut painter,
+                assets,
                 layout.language,
-                &assets.widgets,
-                0,
-                106,
+                &assets.icon_language,
                 state_for(layout.language, mouse, focused(Action::Language)),
             );
-            widget::icon_button(
+            widget::sprite_icon_button(
                 &mut painter,
+                assets,
                 layout.accessibility,
-                &assets.accessibility,
-                0,
-                0,
+                &assets.icon_accessibility,
                 state_for(
                     layout.accessibility,
                     mouse,
@@ -322,6 +375,52 @@ impl TitleScreen {
     }
 }
 
+/// `icon/trial_available.png` is six 8x8 frames of the Realms diamond stacked
+/// in one file; its `.mcmeta` holds the first frame for 10 ticks (500 ms) and
+/// then steps through the other five every 2 ticks (100 ms).
+const REALMS_DIAMOND_PX: i32 = 8;
+
+fn realms_diamond_frame(elapsed_ms: f64) -> usize {
+    let cycle = (elapsed_ms.rem_euclid(1000.0)) as i32;
+    if cycle < 500 {
+        0
+    } else {
+        1 + ((cycle - 500) / 100) as usize
+    }
+}
+
+/// Greyscale copy of a texture, cached per source so "Monochrome Logo" costs
+/// one conversion per pack reload rather than one per frame.
+fn greyscale(source: &Arc<Texture>) -> Arc<Texture> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(u64, Arc<Texture>)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, texture)) = cache.iter().find(|(id, _)| *id == source.id) {
+            return texture.clone();
+        }
+        let data = source
+            .data
+            .iter()
+            .map(|word| {
+                let alpha = word & 0xFF00_0000;
+                let red = (word >> 16) & 0xFF;
+                let green = (word >> 8) & 0xFF;
+                let blue = word & 0xFF;
+                // ITU-R BT.601 luma, the weights vanilla's grayscale pass uses.
+                let luma = (2126 * red + 7152 * green + 722 * blue) / 10000;
+                alpha | (luma << 16) | (luma << 8) | luma
+            })
+            .collect();
+        let texture = Arc::new(Texture::new(source.width, source.height, data));
+        cache.push((source.id, texture.clone()));
+        texture
+    })
+}
+
 fn state_for(rect: Rect, mouse: (i32, i32), focused: bool) -> ButtonState {
     if rect.contains(mouse.0, mouse.1) || focused {
         ButtonState::Hovered
@@ -341,6 +440,8 @@ fn hovered_action(layout: &Layout, assets: &Assets, mouse: (i32, i32)) -> Option
         .find(|(rect, _, _)| rect.contains(mouse.0, mouse.1))
     {
         Some(action)
+    } else if layout.friends.contains(mouse.0, mouse.1) {
+        Some(Action::Friends)
     } else if layout.language.contains(mouse.0, mouse.1) {
         Some(Action::Language)
     } else if layout.accessibility.contains(mouse.0, mouse.1) {

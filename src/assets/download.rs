@@ -1,13 +1,13 @@
 //! First-launch download of the vanilla asset set straight from Mojang.
 //!
 //! The renderer ships no Mojang art. On the first start it resolves the
-//! version manifest, the 1.20.1 client jar and that version's asset index and
-//! writes the same layout the game uses in its own asset directory:
+//! version manifest, the current release's client jar and that version's asset
+//! index and writes the same layout the game uses in its own asset directory:
 //!
 //! ```text
 //! assets/minecraft/
 //!   textures/font/ascii.png ...      (from the client jar)
-//!   textures/gui/widgets.png ...     (from the client jar)
+//!   textures/gui/sprites/widget/     (from the client jar)
 //!   textures/gui/title/background/   (from the asset index)
 //!   lang/*.json                      (from the asset index)
 //!   texts/splashes.txt               (from the client jar)
@@ -15,9 +15,15 @@
 //!   (the built-in packs, unpacked from the index's resourcepack zips)
 //! ```
 //!
-//! Modern menu chrome (`menu_background`, `menu_list_background`, the two
-//! separators) and the extra panorama sets are taken from the newest installed
-//! game versions that still publish them, exactly like a launcher would.
+//! `assets/.version` records which game version the tree came from. A tree
+//! built by another version is dropped and rebuilt, so locales the new version
+//! no longer ships cannot linger in the language list and files it moved
+//! (1.20.1's `gui/widgets.png` sheet, now `gui/sprites/widget/button*.png`)
+//! cannot be half old, half new.
+//!
+//! Menu chrome (`menu_background`, `menu_list_background`, the two separators)
+//! and the extra panorama sets are taken from the newest installed game
+//! versions that still publish them, exactly like a launcher would.
 //!
 //! Everything is downloaded once and kept: a start with a complete asset tree
 //! does no network I/O at all.
@@ -31,8 +37,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-/// The game version whose art this renderer draws.
-pub const VERSION: &str = "1.20.1";
+/// The game version whose art and translations this renderer draws: the latest
+/// release, so the menus show the same textures and strings as the game whose
+/// layouts they copy.
+pub const VERSION: &str = "26.3";
 
 const MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const OBJECT_URL: &str = "https://resources.download.minecraft.net";
@@ -40,11 +48,16 @@ const OBJECT_URL: &str = "https://resources.download.minecraft.net";
 /// Newest first: menu chrome and panorama sets are taken from the first
 /// version that still publishes them.
 const MODERN_VERSIONS: [&str; 3] = ["26.3", "1.21.4", "1.21.1"];
-/// Extra title panoramas offered by the Video Settings page.
-const PANORAMA_VERSIONS: [&str; 2] = ["1.21.1", "26.3"];
+/// Extra title panoramas offered by the Video Settings page, on top of the
+/// current release's own set.
+const PANORAMA_VERSIONS: [&str; 2] = ["1.20.1", "1.21.1"];
 
 /// Files read out of the client jar, relative to the jar's `assets/minecraft`.
-const JAR_FILES: [&str; 17] = [
+///
+/// The widget art moved out of 1.20.1's `gui/widgets.png` and `gui/slider.png`
+/// sheets into one file per sprite under `gui/sprites/`; the pack screen's
+/// arrows are `gui/sprites/transferable_list/`, one 32x32 cell each.
+const JAR_FILES: [&str; 26] = [
     "textures/font/ascii.png",
     "textures/font/accented.png",
     "textures/font/nonlatin_european.png",
@@ -52,12 +65,21 @@ const JAR_FILES: [&str; 17] = [
     "font/include/default.json",
     "font/include/space.json",
     "font/include/unifont.json",
-    "textures/gui/widgets.png",
-    "textures/gui/slider.png",
-    "textures/gui/accessibility.png",
-    "textures/gui/resource_packs.png",
+    "textures/gui/sprites/widget/button.png",
+    "textures/gui/sprites/widget/button_highlighted.png",
+    "textures/gui/sprites/widget/button_disabled.png",
+    "textures/gui/sprites/widget/slider.png",
+    "textures/gui/sprites/widget/slider_handle.png",
+    "textures/gui/sprites/widget/slider_handle_highlighted.png",
+    "textures/gui/sprites/transferable_list/select.png",
+    "textures/gui/sprites/transferable_list/select_highlighted.png",
+    "textures/gui/sprites/transferable_list/unselect.png",
+    "textures/gui/sprites/transferable_list/unselect_highlighted.png",
+    "textures/gui/sprites/transferable_list/move_up.png",
+    "textures/gui/sprites/transferable_list/move_up_highlighted.png",
+    "textures/gui/sprites/transferable_list/move_down.png",
+    "textures/gui/sprites/transferable_list/move_down_highlighted.png",
     "textures/misc/unknown_pack.png",
-    "textures/gui/options_background.png",
     "textures/gui/title/minecraft.png",
     "textures/gui/title/edition.png",
     "texts/splashes.txt",
@@ -70,23 +92,52 @@ const BUILTIN_PACKS: [&str; 2] = ["high_contrast", "programmer_art"];
 
 /// Titles likely to be present on disk after a normal start. If any is
 /// missing, the boot screen downloads (or repairs) the whole set.
-const REQUIRED: [&str; 11] = [
+const REQUIRED: [&str; 27] = [
     "assets/minecraft/textures/font/ascii.png",
-    "assets/minecraft/textures/gui/widgets.png",
+    "assets/minecraft/textures/gui/sprites/widget/button.png",
+    "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png",
+    "assets/minecraft/textures/gui/sprites/widget/slider_handle.png",
+    "assets/minecraft/textures/gui/sprites/transferable_list/select.png",
     "assets/minecraft/textures/gui/menu_list_background.png",
     "assets/minecraft/textures/gui/title/background/panorama_0.png",
     "assets/minecraft/texts/splashes.txt",
     "assets/minecraft/lang/en_us.json",
     "assets/minecraft/sounds.json",
     "assets/minecraft/sounds/random/click_stereo.ogg",
-    "assets/minecraft/sounds/music/menu/menu1.ogg",
     "assets/high_contrast/pack.mcmeta",
     "assets/programmer_art/pack.mcmeta",
+    "assets/minecraft/textures/gui/sprites/widget/tab.png",
+    "assets/minecraft/textures/gui/sprites/widget/tab_selected.png",
+    "assets/minecraft/textures/gui/sprites/widget/tab_highlighted.png",
+    "assets/minecraft/textures/gui/sprites/widget/tab_selected_highlighted.png",
+    "assets/minecraft/textures/gui/sprites/widget/text_field.png",
+    "assets/minecraft/textures/gui/sprites/widget/text_field_highlighted.png",
+    "assets/minecraft/textures/gui/sprites/widget/checkbox.png",
+    "assets/minecraft/textures/gui/sprites/widget/checkbox_highlighted.png",
+    "assets/minecraft/textures/gui/sprites/widget/checkbox_selected.png",
+    "assets/minecraft/textures/gui/sprites/widget/checkbox_selected_highlighted.png",
+    "assets/minecraft/textures/gui/sprites/friends/friends.png",
+    "assets/minecraft/textures/gui/sprites/icon/language.png",
+    "assets/minecraft/textures/gui/sprites/icon/accessibility.png",
+    "assets/minecraft/textures/gui/sprites/icon/trial_available.png",
 ];
 
-/// True when the asset tree this renderer needs is on disk.
+/// True when the asset tree this renderer needs is on disk *and* came from
+/// [`VERSION`]: a tree from an older game has art and locales the screens no
+/// longer use, so it is rebuilt rather than reused.
 pub fn installed(root: &Path) -> bool {
-    REQUIRED.iter().all(|path| root.join(path).is_file())
+    version_matches(root) && REQUIRED.iter().all(|path| root.join(path).is_file())
+}
+
+/// `assets/.version`: the game version the extracted tree came from.
+fn version_marker(root: &Path) -> PathBuf {
+    root.join("assets/.version")
+}
+
+fn version_matches(root: &Path) -> bool {
+    std::fs::read_to_string(version_marker(root))
+        .map(|version| version.trim() == VERSION)
+        .unwrap_or(false)
 }
 
 /// One progress sample handed to the loading screen.
@@ -403,6 +454,24 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
     fs::create_dir_all(&cache).map_err(|err| format!("{}: {err}", cache.display()))?;
     let agent = agent();
 
+    // Rebuild rather than patch when the tree came from another game version:
+    // the language list is "every file in lang/", so a locale the new version
+    // dropped would otherwise stay on screen, and the extracted art would be a
+    // mix of both versions.
+    if force || !version_matches(root) {
+        for dir in [
+            "assets/minecraft",
+            "assets/high_contrast",
+            "assets/programmer_art",
+        ] {
+            let path = root.join(dir);
+            if path.exists() {
+                fs::remove_dir_all(&path)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+            }
+        }
+    }
+
     reporter.stage("Contacting Mojang", "Reading the version manifest");
     let manifest = get_json(&agent, MANIFEST_URL)?;
     let version_json_url =
@@ -676,8 +745,11 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
                     }
                 }
                 extract_chrome(&jar, &gui)?;
-                // Only the chrome was needed; keep the cache small.
-                let _ = fs::remove_file(&jar);
+                // Only the chrome was needed; keep the cache small. The current
+                // release's jar is also the base tree's cache, so it stays.
+                if jar != jar_path {
+                    let _ = fs::remove_file(&jar);
+                }
                 reporter.advance(size);
             }
             Task::PackChrome { pack, hash, size } => {
@@ -697,6 +769,8 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
             }
         }
     }
+    let marker = version_marker(root);
+    fs::write(&marker, VERSION).map_err(|err| format!("{}: {err}", marker.display()))?;
     reporter.stage("Finishing", "Preparing the menu");
     reporter.progress.done = reporter.progress.total;
     reporter.progress.finished = true;
@@ -705,11 +779,28 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
 }
 
 /// Menu chrome names, relative to `assets/minecraft/textures/gui`.
-const CHROME_NAMES: [&str; 4] = [
+const CHROME_NAMES: [&str; 18] = [
     "menu_background.png",
     "menu_list_background.png",
     "header_separator.png",
     "footer_separator.png",
+    "sprites/widget/tab.png",
+    "sprites/widget/tab_selected.png",
+    "sprites/widget/tab_highlighted.png",
+    "sprites/widget/tab_selected_highlighted.png",
+    "sprites/widget/text_field.png",
+    "sprites/widget/text_field_highlighted.png",
+    "sprites/widget/checkbox.png",
+    "sprites/widget/checkbox_highlighted.png",
+    "sprites/widget/checkbox_selected.png",
+    "sprites/widget/checkbox_selected_highlighted.png",
+    // 26.3 title screen icon buttons: the friends list, language and
+    // accessibility sprites sit on standard 20x20 buttons.
+    "sprites/friends/friends.png",
+    "sprites/icon/language.png",
+    "sprites/icon/accessibility.png",
+    // The Realms button's animated 8x8 diamond (`icon/trial_available`).
+    "sprites/icon/trial_available.png",
 ];
 
 fn extract_chrome(jar: &Path, dest_dir: &Path) -> Result<(), String> {
@@ -723,6 +814,9 @@ fn extract_chrome(jar: &Path, dest_dir: &Path) -> Result<(), String> {
             continue;
         };
         let dest = dest_dir.join(name);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
         let mut out = File::create(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
         std::io::copy(&mut file, &mut out).map_err(|err| format!("{}: {err}", dest.display()))?;
         found += 1;
@@ -744,11 +838,16 @@ fn overlay_pack_chrome(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
         let Some(name) = entry.enclosed_name() else {
             continue;
         };
-        let file_name = name.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        if !CHROME_NAMES.contains(&file_name) {
+        let Some(path) = name.to_str() else {
             continue;
+        };
+        let Some(chrome) = CHROME_NAMES.iter().find(|chrome| path.ends_with(**chrome)) else {
+            continue;
+        };
+        let dest = dest_dir.join(chrome);
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
         }
-        let dest = dest_dir.join(file_name);
         let mut out = File::create(&dest).map_err(|err| format!("{}: {err}", dest.display()))?;
         std::io::copy(&mut entry, &mut out).map_err(|err| format!("{}: {err}", dest.display()))?;
     }
