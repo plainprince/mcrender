@@ -2226,13 +2226,18 @@ impl App {
         pending.gui_scale = pending.gui_scale.max(0);
         let target = pending.backend_kind();
         let previous = self.settings.clone();
+        // Compare choices, not the live backend: "Auto" starts a concrete
+        // backend, so comparing against `self.backend` made every Apply look
+        // like a backend change and rebuilt (or relaunched) the renderer even
+        // when only an unrelated video setting moved.
+        let backend_changed = target != previous.backend_kind();
         let vsync_changed = pending.vsync != previous.vsync;
         self.settings = pending;
         self.next_frame = Instant::now();
         let faces = self.assets().panorama_set(&self.settings.panorama_set);
         self.title_mut().set_faces(faces);
 
-        if target != self.backend {
+        if backend_changed {
             // Apple cannot build a CGL context on a window whose view has
             // already belonged to another context or API: AppKit rejects it
             // with "NSOpenGLContext ... must be called from the main thread"
@@ -2259,6 +2264,10 @@ impl App {
             }
         }
         self.save_settings();
+        // Apply keeps the page open, so the staged copy has to follow what was
+        // just committed; otherwise the next Apply compares the old choice with
+        // the live one and switches all over again.
+        self.video.pending = self.settings.clone();
         true
     }
 
@@ -2333,7 +2342,9 @@ impl App {
                 println!("renderer: {} ({})", renderer.name(), used.as_key());
                 self.renderer = Some(renderer);
                 self.backend = used;
-                self.settings.backend = used.as_key().to_owned();
+                // Store the choice the player made, not what it resolved to:
+                // picking Auto must stay Auto across restarts and Applies.
+                self.settings.backend = kind.as_key().to_owned();
                 self.settings
                     .disabled_backends
                     .retain(|entry| entry != used.as_key());

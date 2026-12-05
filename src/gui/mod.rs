@@ -8,6 +8,7 @@ pub mod menu;
 pub mod packscreen;
 pub mod panorama;
 pub mod title;
+pub mod tooltip;
 pub mod widget;
 pub mod worlds;
 

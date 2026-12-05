@@ -57,7 +57,7 @@ const PANORAMA_VERSIONS: [&str; 2] = ["1.20.1", "1.21.1"];
 /// The widget art moved out of 1.20.1's `gui/widgets.png` and `gui/slider.png`
 /// sheets into one file per sprite under `gui/sprites/`; the pack screen's
 /// arrows are `gui/sprites/transferable_list/`, one 32x32 cell each.
-const JAR_FILES: [&str; 26] = [
+const JAR_FILES: [&str; 28] = [
     "textures/font/ascii.png",
     "textures/font/accented.png",
     "textures/font/nonlatin_european.png",
@@ -79,6 +79,8 @@ const JAR_FILES: [&str; 26] = [
     "textures/gui/sprites/transferable_list/move_up_highlighted.png",
     "textures/gui/sprites/transferable_list/move_down.png",
     "textures/gui/sprites/transferable_list/move_down_highlighted.png",
+    "textures/gui/sprites/tooltip/background.png",
+    "textures/gui/sprites/tooltip/frame.png",
     "textures/misc/unknown_pack.png",
     "textures/gui/title/minecraft.png",
     "textures/gui/title/edition.png",
@@ -92,7 +94,7 @@ const BUILTIN_PACKS: [&str; 2] = ["high_contrast", "programmer_art"];
 
 /// Titles likely to be present on disk after a normal start. If any is
 /// missing, the boot screen downloads (or repairs) the whole set.
-const REQUIRED: [&str; 27] = [
+const REQUIRED: [&str; 29] = [
     "assets/minecraft/textures/font/ascii.png",
     "assets/minecraft/textures/gui/sprites/widget/button.png",
     "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png",
@@ -120,6 +122,8 @@ const REQUIRED: [&str; 27] = [
     "assets/minecraft/textures/gui/sprites/icon/language.png",
     "assets/minecraft/textures/gui/sprites/icon/accessibility.png",
     "assets/minecraft/textures/gui/sprites/icon/trial_available.png",
+    "assets/minecraft/textures/gui/sprites/tooltip/background.png",
+    "assets/minecraft/textures/gui/sprites/tooltip/frame.png",
 ];
 
 /// True when the asset tree this renderer needs is on disk *and* came from

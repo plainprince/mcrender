@@ -225,7 +225,7 @@ pub struct PanoramaSet {
 
 /// Pack paths that make up the GUI chrome. Preloaded together so the first
 /// frame after a pack change does not decode one texture at a time.
-const GUI_TEXTURES: [&str; 35] = [
+const GUI_TEXTURES: [&str; 37] = [
     "textures/gui/sprites/widget/button.png",
     "textures/gui/sprites/widget/button_highlighted.png",
     "textures/gui/sprites/widget/button_disabled.png",
@@ -261,6 +261,8 @@ const GUI_TEXTURES: [&str; 35] = [
     "textures/gui/sprites/icon/language.png",
     "textures/gui/sprites/icon/accessibility.png",
     "textures/gui/sprites/icon/trial_available.png",
+    "textures/gui/sprites/tooltip/background.png",
+    "textures/gui/sprites/tooltip/frame.png",
 ];
 
 /// Folder name of the default (unversioned) panorama set: the folder-less
@@ -314,6 +316,10 @@ pub struct Assets {
     /// `icon/trial_available.png`: the Realms button's animated 8x8 diamond,
     /// six frames of 8x8 stacked in the file.
     pub trial_available: Arc<Texture>,
+    /// 26.3's tooltip box: the `tooltip/background` fill and the
+    /// `tooltip/frame` outline, both 100x100 nine-slices.
+    pub tooltip_background: Arc<Texture>,
+    pub tooltip_frame: Arc<Texture>,
 
     /// 1.21 submenu chrome: the list section's wash and its 2 px separators.
     pub header_separator: Arc<Texture>,
@@ -370,6 +376,8 @@ struct Resolved {
     icon_language: Arc<Texture>,
     icon_accessibility: Arc<Texture>,
     trial_available: Arc<Texture>,
+    tooltip_background: Arc<Texture>,
+    tooltip_frame: Arc<Texture>,
     header_separator: Arc<Texture>,
     footer_separator: Arc<Texture>,
     menu_background: Arc<Texture>,
@@ -433,6 +441,8 @@ impl Assets {
             icon_language: resolved.icon_language,
             icon_accessibility: resolved.icon_accessibility,
             trial_available: resolved.trial_available,
+            tooltip_background: resolved.tooltip_background,
+            tooltip_frame: resolved.tooltip_frame,
 
             header_separator: resolved.header_separator,
             footer_separator: resolved.footer_separator,
@@ -477,6 +487,8 @@ impl Assets {
         self.icon_language = resolved.icon_language;
         self.icon_accessibility = resolved.icon_accessibility;
         self.trial_available = resolved.trial_available;
+        self.tooltip_background = resolved.tooltip_background;
+        self.tooltip_frame = resolved.tooltip_frame;
 
         self.header_separator = resolved.header_separator;
         self.footer_separator = resolved.footer_separator;
@@ -717,6 +729,8 @@ fn resolve(textures: &Arc<TextureManager>, root: &Path) -> Result<Resolved, Stri
         icon_language: texture("textures/gui/sprites/icon/language.png")?,
         icon_accessibility: texture("textures/gui/sprites/icon/accessibility.png")?,
         trial_available: texture("textures/gui/sprites/icon/trial_available.png")?,
+        tooltip_background: texture("textures/gui/sprites/tooltip/background.png")?,
+        tooltip_frame: texture("textures/gui/sprites/tooltip/frame.png")?,
 
         header_separator: texture("textures/gui/header_separator.png")?,
         footer_separator: texture("textures/gui/footer_separator.png")?,

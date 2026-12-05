@@ -239,6 +239,16 @@ disabledBackends:     # comma-separated backends that failed to start
   the same time to cross, only at a constant speed. The label is clipped to
   its 2 px inset, not to the whole widget, so it is cut at the same edge
   vanilla uses instead of reaching the sprite's border.
+* Hovering an option that 26.3 gives a tooltip (the Accessibility rows, Music
+  & Sounds' captions, directional audio, frequency and toast rows, and the
+  Video Settings backend cycle) draws the game's own `tooltip/background` and
+  `tooltip/frame` nine-slices: `TooltipRenderUtil`'s 3 px padding inside the
+  9 px border, 10 px per line and a 12 px cursor offset. Placement follows
+  `MenuTooltipPositioner`, so the box hangs just below the hovered widget and
+  flips above it near the bottom of the screen. Text is word-wrapped at
+  `Tooltip.splitTooltip`'s 170 px, and the finished box is then shifted until
+  it lies fully inside the GUI; vanilla's own positioner only keeps the text
+  origin in range, which let a tooltip near the top or left edge hang off it.
 * Keyboard traversal uses `Tab` / `Shift+Tab`; arrows never move focus.
   `Enter` / `Space` activate the highlighted control, or the first control on
   the screen when nothing has been used yet. When the last-used widget is a
@@ -253,10 +263,12 @@ disabledBackends:     # comma-separated backends that failed to start
   Applying a different backend rebuilds the renderer **in place**: the old
   context is dropped first (two GL contexts cannot share one window), the new
   backend is created on the same window, and the process, its window and
-  everything it holds keep running. Nothing is relaunched, so a shell running
-  the game keeps its job, its log and any live connections. macOS is the
-  exception: AppKit refuses a second context on a view that already belonged to
-  one ("NSOpenGLContext ... must be called from the main thread"), so there the
+  everything it holds keep running. Only a changed Graphics choice does this;
+  the other video settings are applied without touching the renderer. Nothing
+  is relaunched, so a shell running the game keeps its job, its log and any
+  live connections. macOS is the exception: AppKit refuses a second context on
+  a view that already belonged to one ("NSOpenGLContext ... must be called
+  from the main thread"), so there the
   setting is saved and the binary re-execs itself instead, which is what a
   manual restart does. If the new backend cannot start, the previous one is
   recreated so the window keeps drawing and the Video Settings page stays open;

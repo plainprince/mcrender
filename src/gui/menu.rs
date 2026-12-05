@@ -796,6 +796,24 @@ pub fn sound_widgets(assets: &Assets, ui: Ui, settings: &Settings, state: &Sound
         assets.text(settings.music_toast.key()),
         SOUND_TOAST_ID,
     );
+    widgets.tooltip(
+        SOUND_SUBTITLES_ID,
+        assets.text("options.showSubtitles.tooltip"),
+    );
+    widgets.tooltip(
+        SOUND_DIRECTIONAL_ID,
+        assets.text(if settings.directional_audio {
+            "options.directionalAudio.on.tooltip"
+        } else {
+            "options.directionalAudio.off.tooltip"
+        }),
+    );
+    widgets.tooltip(
+        SOUND_FREQUENCY_ID,
+        assets.text("options.music_frequency.tooltip"),
+    );
+    let toast_tooltip = format!("{}.tooltip", settings.music_toast.key());
+    widgets.tooltip(SOUND_TOAST_ID, assets.text(&toast_tooltip));
     widgets.button(sound_done(ui), assets.text("gui.done"), DONE_ID);
     widgets
 }
@@ -838,7 +856,8 @@ pub fn render_sound(
         ui.width,
         (ui.height - SOUND_LIST_BOTTOM - (SOUND_CONTENT_TOP - 4)).max(0),
     );
-    sound_widgets(assets, ui, settings, state).render_clipped(
+    let widgets = sound_widgets(assets, ui, settings, state);
+    widgets.render_clipped(
         &mut painter,
         assets,
         mouse,
@@ -855,6 +874,7 @@ pub fn render_sound(
         crate::gui::widget::state_for(done, mouse, focused == Some(DONE_ID)),
     );
     draw_sound_scrollbar(&mut painter, assets, ui, mouse, state);
+    widgets.render_tooltip(&mut painter, assets, mouse, ui);
 }
 
 pub fn click_sound(
@@ -1263,6 +1283,8 @@ pub fn video_widgets(assets: &Assets, ui: Ui, settings: &Settings, tab: usize) -
         assets.text("gui.done"),
         DONE_ID,
     );
+    // The Graphics tab's backend cycle is this renderer's graphics API choice.
+    widgets.tooltip(20, assets.text("options.graphicsApi.tooltip"));
     widgets
 }
 
@@ -1298,6 +1320,7 @@ pub fn render_video(
         draw_submenu_chrome(&mut painter, assets, ui);
     }
     widgets.render(&mut painter, assets, mouse, focused);
+    widgets.render_tooltip(&mut painter, assets, mouse, ui);
 }
 
 fn fps_from_slider(value: f32) -> i32 {
@@ -1674,6 +1697,49 @@ fn access_placeholder_key(id: u32) -> Option<&'static str> {
     ACCESS_OPTIONS.get(index).map(|(key, _)| *key)
 }
 
+/// The `options.*.tooltip` string vanilla's `Options` attaches to an option,
+/// keyed by the option's own translation key. Options without one in 26.3
+/// (text background, chat opacity and line spacing, ...) stay silent.
+fn access_tooltip(key: &str) -> Option<&'static str> {
+    let tooltip = match key {
+        "options.showSubtitles" => "options.showSubtitles.tooltip",
+        "options.accessibility.high_contrast" => {
+            "options.accessibility.high_contrast.tooltip"
+        }
+        "options.accessibility.menu_background_blurriness" => {
+            "options.accessibility.menu_background_blurriness.tooltip"
+        }
+        "options.notifications.display_time" => {
+            "options.notifications.display_time.tooltip"
+        }
+        "options.screenEffectScale" => "options.screenEffectScale.tooltip",
+        "options.fovEffectScale" => "options.fovEffectScale.tooltip",
+        "options.darknessEffectScale" => "options.darknessEffectScale.tooltip",
+        "options.damageTiltStrength" => "options.damageTiltStrength.tooltip",
+        "options.glintSpeed" => "options.glintSpeed.tooltip",
+        "options.glintStrength" => "options.glintStrength.tooltip",
+        "options.hideLightningFlashes" => "options.hideLightningFlashes.tooltip",
+        "options.darkMojangStudiosBackgroundColor" => {
+            "options.darkMojangStudiosBackgroundColor.tooltip"
+        }
+        "options.hideSplashTexts" => "options.hideSplashTexts.tooltip",
+        // Vanilla ships a macOS wording of the same hotkey help.
+        "options.accessibility.narrator_hotkey" => {
+            if cfg!(target_os = "macos") {
+                "options.accessibility.narrator_hotkey.mac.tooltip"
+            } else {
+                "options.accessibility.narrator_hotkey.tooltip"
+            }
+        }
+        "options.rotateWithMinecart" => "options.rotateWithMinecart.tooltip",
+        "options.accessibility.high_contrast_block_outline" => {
+            "options.accessibility.high_contrast_block_outline.tooltip"
+        }
+        _ => return None,
+    };
+    Some(tooltip)
+}
+
 pub fn accessibility_widgets(assets: &Assets, ui: Ui, settings: &Settings) -> Widgets {
     let mut widgets = Widgets::new();
     for (index, &(key, control)) in ACCESS_OPTIONS.iter().enumerate() {
@@ -1713,6 +1779,9 @@ pub fn accessibility_widgets(assets: &Assets, ui: Ui, settings: &Settings) -> Wi
             | AccessControl::HighContrast
             | AccessControl::HideSplash
             | AccessControl::MonochromeLogo => widgets.button(rect, label, id),
+        }
+        if let Some(tooltip) = access_tooltip(key) {
+            widgets.tooltip(id, assets.text(tooltip));
         }
     }
 
@@ -1768,7 +1837,10 @@ pub fn render_accessibility(
         WHITE,
         true,
     );
-    accessibility_widgets(assets, ui, settings).render(&mut painter, assets, mouse, focused);
+    let widgets = accessibility_widgets(assets, ui, settings);
+    widgets.render(&mut painter, assets, mouse, focused);
+    // Drawn last so the tooltip sits above the list and the footer.
+    widgets.render_tooltip(&mut painter, assets, mouse, ui);
 }
 
 pub fn click_accessibility(

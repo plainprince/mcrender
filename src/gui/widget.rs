@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::assets::{Assets, Texture};
 use crate::gfx::{Filter, Painter};
-use crate::gui::Rect;
+use crate::gui::{Rect, Ui};
 
 const WHITE: u32 = 0xFFFF_FFFF;
 const DISABLED_TEXT: u32 = 0xFFA0_A0A0;
@@ -392,6 +392,9 @@ pub enum Hit {
 
 pub struct Widgets {
     items: Vec<Widget>,
+    /// `AbstractWidget.setTooltip`: texts keyed by widget id, drawn only for
+    /// the control under the pointer.
+    tooltips: Vec<(u32, String)>,
 }
 
 impl Default for Widgets {
@@ -404,6 +407,7 @@ impl Widgets {
     pub fn new() -> Self {
         Self {
             items: Vec::with_capacity(32),
+            tooltips: Vec::new(),
         }
     }
 
@@ -605,6 +609,48 @@ impl Widgets {
         if clip.is_some() {
             painter.pop_clip();
         }
+    }
+
+    /// Attach a tooltip to a widget id, like vanilla's
+    /// `AbstractWidget.setTooltip`. [`Widgets::render_tooltip`] draws it after
+    /// the widgets so a list clip or the footer can never cut it off.
+    pub fn tooltip(&mut self, id: u32, text: impl Into<String>) {
+        self.tooltips.push((id, text.into()));
+    }
+
+    /// Draw the tooltip of the widget under the pointer, if it has one.
+    pub fn render_tooltip(
+        &self,
+        painter: &mut Painter,
+        assets: &Assets,
+        mouse: (i32, i32),
+        ui: Ui,
+    ) {
+        let Some(hovered) = self
+            .items
+            .iter()
+            .rev()
+            .find(|widget| widget.rect().contains(mouse.0, mouse.1))
+        else {
+            return;
+        };
+        let Some(text) = self
+            .tooltips
+            .iter()
+            .find(|(id, _)| *id == hovered.id())
+            .map(|(_, text)| text.as_str())
+        else {
+            return;
+        };
+        let rect = hovered.rect();
+        let placed = crate::gui::tooltip::layout(
+            &assets.font,
+            text,
+            (ui.width, ui.height),
+            mouse,
+            rect,
+        );
+        crate::gui::tooltip::draw(painter, assets, &placed);
     }
 
     /// Enabled widget ids in insertion (Tab) order.
