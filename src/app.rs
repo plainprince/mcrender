@@ -214,8 +214,6 @@ impl App {
             mouse_down: false,
             bench_samples: Vec::new(),
             bench_start: Instant::now(),
-            next_present: Instant::now(),
-            present_spacing: PRESENT_SPACING_FLOOR,
             trim_at: None,
             panorama: RefCell::new(None),
             blurred: None,
@@ -267,14 +265,6 @@ impl App {
 }
 
 const ASSETS_LOADED: &str = "the asset set is loaded before any game screen draws";
-
-/// Shortest spacing between presentations. Even a surface that never blocks
-/// gets presents spaced out this far, so a loop faster than the driver can
-/// absorb does not spend its time inside `present`.
-const PRESENT_SPACING_FLOOR: Duration = Duration::from_millis(4);
-/// One slow present (a window-server hitch, a Space switch) must not leave
-/// presentation throttled for the rest of the run.
-const PRESENT_SPACING_CEILING: Duration = Duration::from_millis(100);
 
 struct App {
     /// `None` during the first-launch download, until the tree is complete.
@@ -353,13 +343,6 @@ struct App {
     blurred_job: Option<BlurKey>,
     /// Start the title-screen warm-up only once the real window size is known.
     precompute_started: bool,
-    /// Earliest moment the next frame may be handed to the window server when
-    /// VSync is off, so presentation never pins the frame loop to the display.
-    next_present: Instant,
-    /// Shortest useful spacing between presentations, learned from how long a
-    /// present had to wait for the surface.
-    present_spacing: Duration,
-
     /// Do not start expensive blur work while the window manager is still
     /// settling the initial size or a resize is in progress.
     last_resize: Instant,
@@ -1348,27 +1331,19 @@ impl App {
         if let Err(err) = renderer.render(&frame) {
             eprintln!("[render] {err}");
         }
-        // With VSync on the swap is the pacing: every finished frame goes to
-        // the surface and the driver makes the loop wait for the refresh.
-        // Without VSync that same wait is not a refresh but a busy surface:
-        // macOS hands out at most three drawables and `nextDrawable` blocks
-        // until the window server frees one, once per refresh. Presenting
-        // every drawn frame therefore locked the loop to 120 fps on ProMotion
-        // whatever the cap said. Present at the pace the surface reveals
-        // instead and let the frames in between be drawn and dropped, which
-        // is what a display does with them anyway.
-        let now = Instant::now();
-        if self.settings.vsync || now >= self.next_present {
-            if let Some(window) = &window {
-                window.pre_present_notify();
-            }
-            let started = Instant::now();
-            if let Err(err) = renderer.present() {
-                eprintln!("[render] {err}");
-            }
-            let waited = started.elapsed();
-            self.present_spacing = next_present_spacing(self.present_spacing, waited);
-            self.next_present = started + self.present_spacing;
+        // One present per drawn frame, exactly like an OpenGL swap. A surface
+        // whose drawable pool is empty waits here for the window server, which
+        // is also how the display paces the loop: on Metal the third drawable
+        // in flight blocks `nextDrawable` until the next refresh commits one.
+        // Presenting on a hand-rolled schedule instead only moves that wait
+        // off the refresh: presents that miss the commit window leave the
+        // compositor showing the same frame twice and then jumping, which is
+        // visible as judder, so the surface's own pace is left alone.
+        if let Some(window) = &window {
+            window.pre_present_notify();
+        }
+        if let Err(err) = renderer.present() {
+            eprintln!("[render] {err}");
         }
 
         self.frames += 1;
@@ -2254,7 +2229,6 @@ impl App {
         let vsync_changed = pending.vsync != previous.vsync;
         self.settings = pending;
         self.next_frame = Instant::now();
-        self.next_present = Instant::now();
         let faces = self.assets().panorama_set(&self.settings.panorama_set);
         self.title_mut().set_faces(faces);
 
@@ -2749,10 +2723,10 @@ impl ApplicationHandler for App {
             return;
         }
         if self.settings.max_fps >= MAX_FPS_UNLIMITED && !self.settings.vsync {
-            // No cap and no VSync: draw continuously from the event loop.
-            // `present` coalesces the finished frames to the surface's own
-            // pace, so a display server that cannot take a frame is dropped
-            // from rather than waited for.
+            // No cap and no VSync: draw continuously from the event loop,
+            // one present per frame. On a surface that blocks (Metal) this
+            // settles at the display's refresh rate; on one that does not
+            // (Vulkan mailbox, GL without vsync) it reports the loop's rate.
             event_loop.set_control_flow(ControlFlow::Poll);
             self.draw(event_loop);
             return;
@@ -2784,21 +2758,6 @@ fn remove_before(text: &mut String, cursor: &mut usize) {
 fn remove_at(text: &mut String, index: usize) {
     if let Some((byte, _)) = text.char_indices().nth(index) {
         text.remove(byte);
-    }
-}
-
-/// Follow the pace the surface reveals. A present that had to wait is the
-/// display refusing a frame it cannot show yet, so that wait is the shortest
-/// useful spacing; a present that did not wait shortens the spacing again,
-/// down to the floor.
-fn next_present_spacing(spacing: Duration, waited: Duration) -> Duration {
-    // A present that had to wait reveals how fast the surface accepts frames,
-    // so that wait is the spacing from then on. One that did not wait shortens
-    // it again, which walks the spacing back down to the surface's real pace.
-    if waited > spacing {
-        waited.min(PRESENT_SPACING_CEILING)
-    } else {
-        (spacing - spacing / 64).max(PRESENT_SPACING_FLOOR)
     }
 }
 

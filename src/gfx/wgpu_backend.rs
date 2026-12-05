@@ -1072,10 +1072,11 @@ impl WgpuSurface {
         Ok(())
     }
 
-    /// Copy the newest drawn frame into a drawable. The capped and vsync paths
-    /// call this right after `render`; an uncapped run calls it from the
-    /// compositor's redraw event, which is where a frame that the display
-    /// cannot take yet is dropped instead of stalling the loop.
+    /// Copy the newest drawn frame into a drawable, once per drawn frame. A
+    /// surface whose drawable pool is empty waits here for the window server,
+    /// which is how a display paces the loop; the app never presents on a
+    /// schedule of its own, because a present that misses the commit window
+    /// makes the compositor show one frame twice and then skip one.
     pub fn present(&mut self) -> Result<(), String> {
         if !self.ready {
             return Ok(());
