@@ -225,12 +225,69 @@ fn create_surface(window: &Arc<Window>) -> Result<SoftSurface, String> {
 fn prebuild(window: &Arc<Window>) -> Result<Option<SurfaceHandoff>, String> {
     #[cfg(target_os = "macos")]
     {
-        Ok(Some(SurfaceHandoff(create_surface(window)?)))
+        sync_view_scale(window);
+        let mut surface = create_surface(window)?;
+        warn_on_layer_scale(window, &mut surface);
+        Ok(Some(SurfaceHandoff(surface)))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = window;
         Ok(None)
+    }
+}
+
+/// Point the view's layer at the window's backing scale before softbuffer adds
+/// its own layer to it.
+///
+/// softbuffer's Core Graphics backend sizes that layer from the view layer's
+/// `contentsScale` when the surface is built, and our frame is in physical
+/// pixels. A surface built before AppKit applied the window's scale therefore
+/// maps one buffer pixel to one point: on a 2x display the frame is drawn at
+/// double size with three quarters of it outside the window. Setting the scale
+/// here is what AppKit does when the view is first displayed, only earlier.
+#[cfg(target_os = "macos")]
+fn sync_view_scale(window: &Arc<Window>) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `ns_view` is this window's live view, and winit only hands out the
+    // handle on the main thread, which is where `PresentWorker::new` runs.
+    // `setWantsLayer:`, `layer` and `setContentsScale:` are plain AppKit and
+    // CALayer accessors; the layer may legitimately be missing (nil), which is
+    // why it is checked before use.
+    unsafe {
+        let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+        let _: () = msg_send![view, setWantsLayer: Bool::YES];
+        let layer: *mut AnyObject = msg_send![view, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setContentsScale: window.scale_factor()];
+        }
+    }
+}
+
+/// Report the case [`sync_view_scale`] cannot fix: the layer softbuffer built
+/// expects a different pixel size than the window reports, so the frame would
+/// be drawn at the wrong scale. Silent when they agree, which is the norm.
+#[cfg(target_os = "macos")]
+fn warn_on_layer_scale(window: &Arc<Window>, surface: &mut SoftSurface) {
+    let Ok(buffer) = surface.buffer_mut() else {
+        return;
+    };
+    let size = window.inner_size();
+    let layer = (buffer.width().get(), buffer.height().get());
+    if layer != (size.width, size.height) {
+        eprintln!(
+            "[software] core graphics layer is {}x{}, window is {}x{}",
+            layer.0, layer.1, size.width, size.height
+        );
     }
 }
 

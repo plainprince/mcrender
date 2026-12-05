@@ -23,6 +23,11 @@ wgpu = "24"
 winit = "0.30"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+# Setting the view's backing scale before the software surface is created (see
+# `gfx::present::sync_view_scale`). Same version winit and softbuffer use.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
 [profile.dev]
 opt-level = 2
 

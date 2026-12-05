@@ -309,7 +309,11 @@ disabledBackends:     # comma-separated backends that failed to start
   only take the window's `NSView` there, then hands it over); three buffers
   rotate between the rasteriser, a waiting slot and the display server, and a
   buffer is only handed back after `present` released it, so the compositor
-  never reads memory the loop is writing. Frames coalesce in the waiting slot: a newer
+  never reads memory the loop is writing. The frame is in physical pixels and
+  macOS maps it through the view layer's `contentsScale`, so that scale is set
+  to the window's backing scale before the Core Graphics surface is built;
+  otherwise a Retina window draws the frame at double size with three quarters
+  of it outside the window. Frames coalesce in the waiting slot: a newer
   frame replaces a queued one whose buffer is recycled immediately, so the
   loop is never made to wait for frames nobody will see. Measured at
   1642x1788 (GUI 547x596) on the title screen, VSync on, cap 120: 65.5 ms per
