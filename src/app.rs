@@ -214,8 +214,8 @@ impl App {
             mouse_down: false,
             bench_samples: Vec::new(),
             bench_start: Instant::now(),
-            present_on_redraw: false,
-            drawn: false,
+            next_present: Instant::now(),
+            present_spacing: PRESENT_SPACING_FLOOR,
             trim_at: None,
             panorama: RefCell::new(None),
             blurred: None,
@@ -267,6 +267,14 @@ impl App {
 }
 
 const ASSETS_LOADED: &str = "the asset set is loaded before any game screen draws";
+
+/// Shortest spacing between presentations. Even a surface that never blocks
+/// gets presents spaced out this far, so a loop faster than the driver can
+/// absorb does not spend its time inside `present`.
+const PRESENT_SPACING_FLOOR: Duration = Duration::from_millis(4);
+/// One slow present (a window-server hitch, a Space switch) must not leave
+/// presentation throttled for the rest of the run.
+const PRESENT_SPACING_CEILING: Duration = Duration::from_millis(100);
 
 struct App {
     /// `None` during the first-launch download, until the tree is complete.
@@ -345,11 +353,12 @@ struct App {
     blurred_job: Option<BlurKey>,
     /// Start the title-screen warm-up only once the real window size is known.
     precompute_started: bool,
-    /// Frames are presented from the compositor's redraw event instead of
-    /// from the frame loop, so a slow display server never stalls drawing.
-    present_on_redraw: bool,
-    /// The back buffer holds a frame that has not been swapped yet.
-    drawn: bool,
+    /// Earliest moment the next frame may be handed to the window server when
+    /// VSync is off, so presentation never pins the frame loop to the display.
+    next_present: Instant,
+    /// Shortest useful spacing between presentations, learned from how long a
+    /// present had to wait for the surface.
+    present_spacing: Duration,
 
     /// Do not start expensive blur work while the window manager is still
     /// settling the initial size or a resize is in progress.
@@ -1336,21 +1345,30 @@ impl App {
         if self.options.capture.is_some() && self.frames + 1 == 60 {
             renderer.begin_capture();
         }
-        if let Some(window) = &window {
-            window.pre_present_notify();
-        }
         if let Err(err) = renderer.render(&frame) {
             eprintln!("[render] {err}");
         }
-        self.drawn = true;
-        // With vsync on, the draw itself is the presented frame: the driver
-        // paces the swap. Otherwise the compositor's redraw event presents
-        // the latest finished frame.
-        if !self.present_on_redraw {
-            self.drawn = false;
+        // With VSync on the swap is the pacing: every finished frame goes to
+        // the surface and the driver makes the loop wait for the refresh.
+        // Without VSync that same wait is not a refresh but a busy surface:
+        // macOS hands out at most three drawables and `nextDrawable` blocks
+        // until the window server frees one, once per refresh. Presenting
+        // every drawn frame therefore locked the loop to 120 fps on ProMotion
+        // whatever the cap said. Present at the pace the surface reveals
+        // instead and let the frames in between be drawn and dropped, which
+        // is what a display does with them anyway.
+        let now = Instant::now();
+        if self.settings.vsync || now >= self.next_present {
+            if let Some(window) = &window {
+                window.pre_present_notify();
+            }
+            let started = Instant::now();
             if let Err(err) = renderer.present() {
                 eprintln!("[render] {err}");
             }
+            let waited = started.elapsed();
+            self.present_spacing = next_present_spacing(self.present_spacing, waited);
+            self.next_present = started + self.present_spacing;
         }
 
         self.frames += 1;
@@ -2224,8 +2242,9 @@ impl App {
     }
 
     /// Copy the staged Video Settings into the live settings. A backend change
-    /// rebuilds the renderer in place; the process, its window and its
-    /// connections keep running. Returns false when the switch failed and the
+    /// rebuilds the renderer in place, so the window and everything it holds
+    /// keep running; macOS instead re-execs the process (see
+    /// [`Self::relaunch_into`]). Returns false when the switch failed and the
     /// screen should stay open.
     fn commit_video(&mut self) -> bool {
         let mut pending = self.video.pending.clone();
@@ -2235,10 +2254,23 @@ impl App {
         let vsync_changed = pending.vsync != previous.vsync;
         self.settings = pending;
         self.next_frame = Instant::now();
+        self.next_present = Instant::now();
         let faces = self.assets().panorama_set(&self.settings.panorama_set);
         self.title_mut().set_faces(faces);
 
         if target != self.backend {
+            // Apple cannot build a CGL context on a window whose view has
+            // already belonged to another context or API: AppKit rejects it
+            // with "NSOpenGLContext ... must be called from the main thread"
+            // even though the loop is on the main thread, because the view's
+            // layer still belongs to the old context. A fresh process is what
+            // a manual restart does, so restart instead.
+            #[cfg(target_os = "macos")]
+            {
+                if self.relaunch_into(target) {
+                    return false;
+                }
+            }
             if !self.switch_backend(target) {
                 // Keep everything except the backend choice that failed.
                 self.settings.backend = previous.backend;
@@ -2256,10 +2288,54 @@ impl App {
         true
     }
 
+    /// macOS replacement for [`Self::switch_backend`]: save the staged settings
+    /// and re-exec this binary, which is the only way Apple's driver accepts a
+    /// different context on the window. Returns false only when the new process
+    /// could not be started, so the caller can still try the in-place switch.
+    #[cfg(target_os = "macos")]
+    fn relaunch_into(&self, target: BackendKind) -> bool {
+        // The caller already staged the new settings; persist them before the
+        // new process reads `options.txt`.
+        self.save_settings();
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                eprintln!("[backend] cannot locate this executable: {err}");
+                return false;
+            }
+        };
+        let mut command = Command::new(exe);
+        // A pinned `--backend` would override the setting that was just saved,
+        // which is the opposite of what Apply asked for.
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--backend" {
+                args.next();
+                continue;
+            }
+            if arg.starts_with("--backend=") {
+                continue;
+            }
+            command.arg(arg);
+        }
+        println!(
+            "[backend] restarting to use {} (macOS cannot switch a live window)",
+            target.label()
+        );
+        match command.spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("[backend] restart failed: {err}");
+                false
+            }
+        }
+    }
+
     /// Replace the renderer without restarting: the old context is dropped
     /// first (two GL contexts cannot share one window), then the requested
     /// backend is created on the existing window. On failure the previous
-    /// backend is recreated so the game keeps rendering.
+    /// backend is recreated so the game keeps rendering. macOS goes through
+    /// [`Self::relaunch_into`] instead, where this cannot work.
     fn switch_backend(&mut self, kind: BackendKind) -> bool {
         if kind == self.backend && self.renderer.is_some() {
             return true;
@@ -2617,21 +2693,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if self.present_on_redraw {
-                    // One swap per compositor frame. The frame loop keeps
-                    // drawing between callbacks, so a slow display server
-                    // throttles presentation instead of the frame loop.
-                    if self.drawn {
-                        self.drawn = false;
-                        if let Some(renderer) = self.renderer.as_mut() {
-                            if let Err(err) = renderer.present() {
-                                eprintln!("[render] {err}");
-                            }
-                        }
-                    }
-                } else {
-                    self.draw(event_loop);
-                }
+                self.draw(event_loop);
                 return;
             }
             _ => {}
@@ -2676,32 +2738,26 @@ impl ApplicationHandler for App {
             }
             self.next_frame += budget;
             event_loop.set_control_flow(ControlFlow::Poll);
-            // The cap timer is the only clock here. Presenting on the redraw
-            // callback as well hands the swap to the compositor's clock, and
-            // the two drift against each other: the swap waits for the window
-            // server, one or more deadlines pass, and the loop then has to
-            // choose between dropping frames and bursting through them - the
-            // "steady 120, then a hitch to 60 for a moment" pattern. Present
-            // the frame this loop just finished instead, and do not ask for a
-            // redraw: `RedrawRequested` draws when `present_on_redraw` is
-            // false, which would double the frame rate behind the timer.
-            self.present_on_redraw = false;
+            // The cap timer is the only clock here. Drawing from a redraw
+            // callback as well would hand the pace to the compositor, and the
+            // two clocks drift against each other: the swap waits for the
+            // window server, one or more deadlines pass, and the loop then
+            // has to choose between dropping frames and bursting through
+            // them - the "steady 120, then a hitch to 60 for a moment"
+            // pattern. So this branch draws for itself.
             self.draw(event_loop);
             return;
         }
         if self.settings.max_fps >= MAX_FPS_UNLIMITED && !self.settings.vsync {
             // No cap and no VSync: draw continuously from the event loop.
-            // The redraw event presents the newest finished frame at the
-            // display's pace, so a slow display server cannot stall the
-            // frame loop.
+            // `present` coalesces the finished frames to the surface's own
+            // pace, so a display server that cannot take a frame is dropped
+            // from rather than waited for.
             event_loop.set_control_flow(ControlFlow::Poll);
-            self.present_on_redraw = true;
             self.draw(event_loop);
-            window.request_redraw();
             return;
         }
         // Complement-driven mode: one draw per compositor frame callback.
-        self.present_on_redraw = false;
         event_loop.set_control_flow(ControlFlow::Wait);
         window.request_redraw();
     }
@@ -2728,6 +2784,21 @@ fn remove_before(text: &mut String, cursor: &mut usize) {
 fn remove_at(text: &mut String, index: usize) {
     if let Some((byte, _)) = text.char_indices().nth(index) {
         text.remove(byte);
+    }
+}
+
+/// Follow the pace the surface reveals. A present that had to wait is the
+/// display refusing a frame it cannot show yet, so that wait is the shortest
+/// useful spacing; a present that did not wait shortens the spacing again,
+/// down to the floor.
+fn next_present_spacing(spacing: Duration, waited: Duration) -> Duration {
+    // A present that had to wait reveals how fast the surface accepts frames,
+    // so that wait is the spacing from then on. One that did not wait shortens
+    // it again, which walks the spacing back down to the surface's real pace.
+    if waited > spacing {
+        waited.min(PRESENT_SPACING_CEILING)
+    } else {
+        (spacing - spacing / 64).max(PRESENT_SPACING_FLOOR)
     }
 }
 

@@ -169,6 +169,29 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Copies the finished frame into the drawable. A render pass rather than
+/// `copy_texture_to_texture` because a surface texture is only guaranteed to be
+/// usable as a render attachment, and `textureLoad` at the fragment's own pixel
+/// keeps the copy exact.
+const BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var frame: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(corners[index], 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(frame, vec2<i32>(at.xy), 0);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Globals {
@@ -202,8 +225,11 @@ struct Core {
     queue: wgpu::Queue,
     quad_pipeline: wgpu::RenderPipeline,
     panorama_pipeline: wgpu::RenderPipeline,
+    /// Full-window copy of the finished frame into the drawable.
+    blit_pipeline: wgpu::RenderPipeline,
     texture_layout: wgpu::BindGroupLayout,
     panorama_layout: wgpu::BindGroupLayout,
+    blit_layout: wgpu::BindGroupLayout,
     globals_buffer: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
     sampler_nearest: wgpu::Sampler,
@@ -310,6 +336,21 @@ impl Core {
             ],
         });
 
+        // The present pass reads the finished frame as a single texture.
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blit layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+
         let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals bind"),
             layout: &globals_layout,
@@ -327,6 +368,10 @@ impl Core {
             label: Some("panorama shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PANORAMA_WGSL)),
         });
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(BLIT_WGSL)),
+        });
 
         let quad_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -338,6 +383,13 @@ impl Core {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("panorama pipeline layout"),
                 bind_group_layouts: &[&globals_layout, &panorama_layout],
+                push_constant_ranges: &[],
+            });
+
+        let blit_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("blit pipeline layout"),
+                bind_group_layouts: &[&blit_layout],
                 push_constant_ranges: &[],
             });
 
@@ -378,6 +430,32 @@ impl Core {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &panorama_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blit pipeline"),
+            layout: Some(&blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -441,8 +519,10 @@ impl Core {
             queue,
             quad_pipeline,
             panorama_pipeline,
+            blit_pipeline,
             texture_layout,
             panorama_layout,
+            blit_layout,
             globals_buffer,
             globals_bind,
             sampler_nearest,
@@ -536,6 +616,47 @@ impl Core {
                 },
             ],
         })
+    }
+
+    /// Bind a finished frame for the present pass.
+    fn frame_bind(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame bind"),
+            layout: &self.blit_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        })
+    }
+
+    /// Copy a finished frame into `view`, which is the drawable.
+    fn blit(&self, bind: &wgpu::BindGroup, view: &wgpu::TextureView) -> wgpu::CommandBuffer {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("present"),
+            });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.finish()
     }
 
     fn panorama(&mut self, chain: &Arc<PanoramaFaces>) -> u64 {
@@ -751,6 +872,23 @@ pub struct WgpuSurface {
     config: wgpu::SurfaceConfiguration,
     width: u32,
     height: u32,
+    /// The last frame `render` produced. It stays on the GPU until the
+    /// compositor asks for a redraw (`present`), so acquiring a drawable never
+    /// happens on the frame loop. The OpenGL and software backends split draw
+    /// and present the same way; without it the window server paces the loop
+    /// and an uncapped run reads a fraction of what the loop can do.
+    target: Option<PresentTarget>,
+    /// True when `target` holds a frame `present` has not copied yet.
+    ready: bool,
+}
+
+struct PresentTarget {
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    /// Owns the texture `view` and `bind` point at.
+    _texture: wgpu::Texture,
 }
 
 impl WgpuSurface {
@@ -842,6 +980,8 @@ impl WgpuSurface {
             config,
             width,
             height,
+            target: None,
+            ready: false,
         })
     }
 
@@ -876,10 +1016,76 @@ impl WgpuSurface {
         self.surface.configure(&self.core.device, &self.config);
     }
 
+    /// Draw the frame into this backend's own texture. Presentation is
+    /// separate: [`WgpuSurface::present`] copies the finished frame into a
+    /// drawable, so a window server that is not consuming frames fast enough
+    /// cannot slow the loop down.
     pub fn render(&mut self, frame: &Frame) -> Result<(), String> {
         let trace = std::env::var_os("MCRENDER_TRACE").is_some();
-        let t_acquire = std::time::Instant::now();
         self.resize(frame.width, frame.height);
+        let width = frame.width.max(1);
+        let height = frame.height.max(1);
+        let stale = match &self.target {
+            Some(target) => target.width != width || target.height != height,
+            None => true,
+        };
+        if stale {
+            let texture = self.core.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("menu frame"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind = self.core.frame_bind(&view);
+            self.target = Some(PresentTarget {
+                view,
+                bind,
+                width,
+                height,
+                _texture: texture,
+            });
+        }
+        let Some(target) = self.target.as_ref() else {
+            return Ok(());
+        };
+        let t_draw = std::time::Instant::now();
+        let command = self.core.encode(frame, &target.view);
+        self.core.queue.submit([command]);
+        let draw = t_draw.elapsed();
+        self.ready = true;
+        if trace {
+            eprintln!(
+                "[trace] wgpu draw {:.2} ms",
+                draw.as_secs_f64() * 1000.0
+            );
+        }
+        Ok(())
+    }
+
+    /// Copy the newest drawn frame into a drawable. The capped and vsync paths
+    /// call this right after `render`; an uncapped run calls it from the
+    /// compositor's redraw event, which is where a frame that the display
+    /// cannot take yet is dropped instead of stalling the loop.
+    pub fn present(&mut self) -> Result<(), String> {
+        if !self.ready {
+            return Ok(());
+        }
+        let trace = std::env::var_os("MCRENDER_TRACE").is_some();
+        self.ready = false;
+        let Some(target) = self.target.as_ref() else {
+            return Ok(());
+        };
+        let t_acquire = std::time::Instant::now();
         let output = match self.surface.get_current_texture() {
             Ok(output) => output,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -891,26 +1097,23 @@ impl WgpuSurface {
             Err(err) => return Err(format!("surface: {err}")),
         };
         let acquire = t_acquire.elapsed();
-        let t_encode = std::time::Instant::now();
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let command = self.core.encode(frame, &view);
-        let encode = t_encode.elapsed();
-        let t_submit = std::time::Instant::now();
+        let t_blit = std::time::Instant::now();
+        let command = self.core.blit(&target.bind, &view);
         self.core.queue.submit([command]);
-        let submit = t_submit.elapsed();
+        let blit = t_blit.elapsed();
         let t_present = std::time::Instant::now();
         output.present();
         let present = t_present.elapsed();
         if trace {
-            let total = acquire + encode + submit + present;
+            let total = acquire + blit + present;
             if total.as_micros() > 800 {
                 eprintln!(
-                    "[trace] wgpu acquire {:.2} encode {:.2} submit {:.2} present {:.2} = {:.2} ms",
+                    "[trace] wgpu acquire {:.2} blit {:.2} present {:.2} = {:.2} ms",
                     acquire.as_secs_f64() * 1000.0,
-                    encode.as_secs_f64() * 1000.0,
-                    submit.as_secs_f64() * 1000.0,
+                    blit.as_secs_f64() * 1000.0,
                     present.as_secs_f64() * 1000.0,
                     total.as_secs_f64() * 1000.0
                 );
@@ -958,7 +1161,11 @@ pub fn render_offscreen(frame: &Frame, backends: wgpu::Backends) -> Result<Vec<u
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        // `TEXTURE_BINDING` so the present blit can sample this frame the way
+        // the window path samples its own frame texture.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -970,7 +1177,27 @@ pub fn render_offscreen(frame: &Frame, backends: wgpu::Backends) -> Result<Vec<u
             label: Some("offscreen frame"),
         });
     let render = core.encode(frame, &view);
-    // The frame's own command buffer first, then the readback copy.
+    // Put the frame on a target the same way the window does, so the screenshot
+    // checks the present blit too.
+    let presented = core.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen present target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let present_view = presented.create_view(&wgpu::TextureViewDescriptor::default());
+    let frame_bind = core.frame_bind(&view);
+    let blit = core.blit(&frame_bind, &present_view);
+    // The frame's own command buffer first, then the present blit and the
+    // readback copy.
     let unpadded = width * 4;
     let padded = unpadded.div_ceil(256) * 256;
     let readback = core.device.create_buffer(&wgpu::BufferDescriptor {
@@ -981,7 +1208,7 @@ pub fn render_offscreen(frame: &Frame, backends: wgpu::Backends) -> Result<Vec<u
     });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: &target,
+            texture: &presented,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -1000,7 +1227,7 @@ pub fn render_offscreen(frame: &Frame, backends: wgpu::Backends) -> Result<Vec<u
             depth_or_array_layers: 1,
         },
     );
-    core.queue.submit([render, encoder.finish()]);
+    core.queue.submit([render, blit, encoder.finish()]);
 
     let slice = readback.slice(..);
     let (sender, receiver) = std::sync::mpsc::channel();

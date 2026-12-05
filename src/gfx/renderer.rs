@@ -110,12 +110,14 @@ impl Renderer {
         }
     }
 
-    /// Present the last drawn frame, for backends that draw and present in
-    /// separate calls. The software backend presents on its worker thread, so
-    /// there is nothing to do here.
+    /// Present the last drawn frame. Every windowed backend draws and presents
+    /// in separate calls, so the frame loop never waits on the display server;
+    /// the software backend has already handed its pixels to the presenter
+    /// thread by the time `render` returns.
     pub fn present(&mut self) -> Result<(), String> {
         match self {
-            Self::Software { .. } | Self::Wgpu(_) => Ok(()),
+            Self::Software { .. } => Ok(()),
+            Self::Wgpu(surface) => surface.present(),
             Self::Gl(surface) => surface.present(),
         }
     }

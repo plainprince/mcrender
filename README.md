@@ -64,11 +64,21 @@ non-sRGB surface/texture format so blending happens in the same space as
 vanilla OpenGL, and they request the high-performance adapter, so a Mac with an
 discrete GPU renders Metal on the discrete one instead of the integrated one.
 
+The wgpu backends draw into a texture of their own and copy it into a drawable
+only when a frame is presented, so the window server's pace never throttles the
+frame loop; the OpenGL and software backends split draw and present the same
+way. With VSync off, presentation is also spaced to the pace the surface
+reveals: a surface that blocks on a drawable (macOS hands out three and waits)
+would otherwise pin the loop to the refresh rate no matter what the frame cap
+says. An uncapped run therefore reports the loop's own rate and frames the
+display cannot take are dropped, like a `SwapInterval(0)` OpenGL swap.
+
 `MCRENDER_TRACE=1` prints the adapter the wgpu backend picked, the surface's
-formats and present modes, and one line per slow frame with the time spent
-acquiring the swapchain image, encoding, submitting and presenting. That
-separates a presenter/driver stall from the cost of rendering, which is the
-first thing to check when one wgpu backend is slower than OpenGL:
+formats and present modes, the cost of drawing a frame, and one line per slow
+present with the time spent acquiring the swapchain image, copying the frame
+into it and presenting. That separates a presenter/driver stall from the cost
+of rendering, which is the first thing to check when one wgpu backend is slower
+than OpenGL:
 
 ```sh
 MCRENDER_TRACE=1 cargo run --release -- --backend metal --bench 6
@@ -242,11 +252,14 @@ disabledBackends:     # comma-separated backends that failed to start
   context is dropped first (two GL contexts cannot share one window), the new
   backend is created on the same window, and the process, its window and
   everything it holds keep running. Nothing is relaunched, so a shell running
-  the game keeps its job, its log and any live connections. If the new backend
-  cannot start, the previous one is recreated so the window keeps drawing and
-  the Video Settings page stays open; a backend that fails at launch is added
-  to `disabledBackends` and disappears from the cycle, so a broken driver
-  cannot lock the renderer out.
+  the game keeps its job, its log and any live connections. macOS is the
+  exception: AppKit refuses a second context on a view that already belonged to
+  one ("NSOpenGLContext ... must be called from the main thread"), so there the
+  setting is saved and the binary re-execs itself instead, which is what a
+  manual restart does. If the new backend cannot start, the previous one is
+  recreated so the window keeps drawing and the Video Settings page stays open;
+  a backend that fails at launch is added to `disabledBackends` and disappears
+  from the cycle, so a broken driver cannot lock the renderer out.
 * `--backend` pins a backend for one run (shown in Video Settings but not
   written to `options.txt` until the page is applied).
 * Frame limiting uses the same 120/260 semantics as vanilla (260 = no limiter).
@@ -254,12 +267,18 @@ disabledBackends:     # comma-separated backends that failed to start
   frame budget, rather than being reset from the actual start of the previous
   frame. If a timer wake is delayed, the already-due frame is drawn
   immediately and the schedule catches up instead of permanently reducing
-  the sustained rate. Measured with VSync off: 60 cap = 59.6 fps, 120 cap =
-  119.3 fps, 240 cap = 236 fps over 2 s (the remaining loss is scheduler
-  preemption while another process is busy). Frames can arrive in short
-  bursts after a delayed wake, because the lost intervals are recovered. With
-  the limiter off, the event loop draws directly instead of going through a
-  redraw-event round trip.
+  the sustained rate. Presentation is coalesced on top of that: with VSync
+  off a finished frame is handed to the surface at most once every few
+  milliseconds, and less often whenever a present had to wait for it, so the
+  loop keeps drawing at the cap instead of at the surface's pace. Measured
+  with VSync off on Vulkan: 60 cap = 58.3 fps, 120 cap = 110-114 fps, 240 cap
+  = 210 fps, unlimited = 1560 fps (OpenGL 1420); the remaining loss is the
+  present work itself, which the frame timer then makes up. Frames can arrive
+  in short bursts after a delayed wake, because the lost intervals are
+  recovered. With the limiter off, the event loop draws directly instead of
+  going through a redraw-event round trip. With VSync on the swap paces the
+  loop instead, so the rate is the display's refresh rate and a cap above it
+  cannot be reached - that is what VSync means on every backend.
 * Presentation is decoupled from drawing. The OpenGL backend draws into the
   back buffer without swapping; the compositor's `RedrawRequested` event
   swaps the newest finished frame, at most once per display frame, after
@@ -273,8 +292,11 @@ disabledBackends:     # comma-separated backends that failed to start
   p50 0.04 ms and p95 0.2-0.4 ms; the remaining p99 spike is the display's
   ~60 Hz presentation, about 1 % of frames. The frame itself is cheap
   (0.04 ms): a loop that never presents measured 4790 fps. The wgpu backends
-  still present inside `Renderer::render` and are therefore paced by their
-  surface.
+  draw into their own texture and blit it into a drawable in `present`; with
+  VSync off the spacing between those presents follows the wait the surface
+  imposed (Metal blocks once its three drawables are handed to the window
+  server), so an uncapped wgpu run reports the loop's rate rather than the
+  refresh rate.
 * The software backend presents on its own thread. `softbuffer`'s
   `Buffer::present` blocks until the display server (and the compositor behind
   it) releases the frame, so pushing from the frame loop made the loop wait
@@ -836,8 +858,13 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
 - The bitmap font covers the default vanilla providers. Scripts that need
   `unifont` (CJK, Arabic, Devanagari, ...) are not rendered, so those rows in
   the language list fall back to the locale code.
-- Windows/macOS vsync, frame limiting and backend switching are wired through
-  the same code paths but could only be exercised on this Linux machine.
+- Windows/macOS vsync, frame limiting and the present coalescing are wired
+  through the same code paths but could only be exercised on this Linux
+  machine. The coalescing exists because macOS hands out three drawables and
+  blocks until the window server frees one; that stall is what used to pin the
+  loop to the refresh rate. macOS switches backends by re-execing the binary,
+  because AppKit will not accept a second context on a view that already had
+  one; that restart path is macOS-only and is likewise unexercised here.
 - A backend disabled after a failed start stays disabled until that entry is
   edited out of `disabledBackends` in `options.txt`; there is no on-screen
   "retry this backend" control yet.
