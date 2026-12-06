@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use winit::window::Window;
 
@@ -923,12 +924,14 @@ struct State {
 /// 120 fps while OpenGL, whose swap does not wait, reached 1500 - however much
 /// GPU headroom is left.
 ///
-/// The frame texture and its blit exist so the two halves can be split: `render`
-/// draws into the backend's own texture and returns, and this thread blits the
-/// newest finished frame into a drawable whenever the compositor offers one.
-/// Frames drawn while a blit is in flight are superseded by the next one, so a
-/// slow display costs dropped frames, not a stalled loop - the same split the
-/// software backend's `PresentWorker` makes for the same reason.
+/// The frame texture and its blit exist so the two halves can be split:
+/// `render` draws into the backend's own texture and returns, and this thread
+/// blits the newest finished frame into a drawable whenever the compositor
+/// offers one. With VSync off, frames drawn while a blit is in flight are
+/// superseded by the next one, so a slow display costs dropped frames, not a
+/// stalled loop - the same split the software backend's `PresentWorker` makes
+/// for the same reason. With VSync on, `present` waits for this thread to
+/// finish the frame, so the display paces the loop and nothing is superseded.
 ///
 /// This is not a free lunch: a present holds a slot in the device's one command
 /// queue until its drawable is displayed, so submits made while it is pending
@@ -969,14 +972,39 @@ impl Presents {
         })
     }
 
-    /// Hand the newest finished frame over. Never waits: a frame the display has
-    /// no drawable for is dropped when the next one arrives.
-    fn submit(&self, frame: wgpu::BindGroup) {
+    /// Hand the newest finished frame over and return the generation it was
+    /// queued as. Never waits: a frame the display has no drawable for is
+    /// dropped when the next one arrives.
+    fn submit(&self, frame: wgpu::BindGroup) -> u64 {
         let mut state = self.shared.state.lock().expect("present state");
         state.frame = Some(frame);
         state.generation += 1;
+        let generation = state.generation;
         drop(state);
         self.shared.wake.notify_one();
+        generation
+    }
+
+    /// Wait until the frame queued as `generation` has reached a drawable, or
+    /// `timeout` passes. VSync uses this as the loop's clock: the next frame is
+    /// only drawn once the display has taken the previous one, so no frame is
+    /// left queued behind the last blit to be shown in a burst with the one
+    /// after it.
+    fn wait_presented(&self, generation: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().expect("present state");
+        while state.presented < generation && !state.stop {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (next, _) = self
+                .shared
+                .wake
+                .wait_timeout(state, deadline - now)
+                .expect("present state");
+            state = next;
+        }
     }
 
     fn resize(&self, width: u32, height: u32) {
@@ -1039,6 +1067,39 @@ fn run_present(
             surface.configure(&gpu.device, &config);
         }
 
+        // Take the drawable before looking for a frame, so the blit lands right
+        // behind a refresh instead of at whatever moment the loop happened to
+        // finish drawing. Acquiring first also means the wait for a refresh is
+        // not stacked on top of the wait for a frame.
+        let t_acquire = Instant::now();
+        let output = match surface.get_current_texture() {
+            Ok(output) => output,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                surface.configure(&gpu.device, &config);
+                match surface.get_current_texture() {
+                    Ok(output) => output,
+                    Err(err) => {
+                        if trace {
+                            eprintln!("[trace] wgpu present: {err}");
+                        }
+                        thread::sleep(Duration::from_millis(4));
+                        continue;
+                    }
+                }
+            }
+            // A window minimized or moved off the display stops handing out
+            // drawables for a while. Nothing about that is the frame loop's
+            // problem, so wait it out instead of tearing the thread down.
+            Err(err) => {
+                if trace {
+                    eprintln!("[trace] wgpu present: {err}");
+                }
+                thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+        };
+        let acquire = t_acquire.elapsed();
+
         // Wait for a frame the display has not seen yet. Everything the loop
         // drew while the last blit was in flight collapses into this one.
         let (frame, generation) = {
@@ -1057,39 +1118,10 @@ fn run_present(
         let Some(frame) = frame else {
             continue;
         };
-
-        let t_acquire = std::time::Instant::now();
-        let output = match surface.get_current_texture() {
-            Ok(output) => output,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                surface.configure(&gpu.device, &config);
-                match surface.get_current_texture() {
-                    Ok(output) => output,
-                    Err(err) => {
-                        if trace {
-                            eprintln!("[trace] wgpu present: {err}");
-                        }
-                        thread::sleep(std::time::Duration::from_millis(4));
-                        continue;
-                    }
-                }
-            }
-            // A window minimized or moved off the display stops handing out
-            // drawables for a while. Nothing about that is the frame loop's
-            // problem, so wait it out instead of tearing the thread down.
-            Err(err) => {
-                if trace {
-                    eprintln!("[trace] wgpu present: {err}");
-                }
-                thread::sleep(std::time::Duration::from_millis(4));
-                continue;
-            }
-        };
-        let acquire = t_acquire.elapsed();
         let view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let t_blit = std::time::Instant::now();
+        let t_blit = Instant::now();
         let command = blit(&gpu.device, &gpu.pipeline, &frame, &view);
         gpu.queue.submit([command]);
         output.present();
@@ -1103,13 +1135,23 @@ fn run_present(
 
         let mut state = shared.state.lock().expect("present state");
         state.presented = generation;
+        drop(state);
+        // Wakes the loop's VSync wait: the frame is in the drawable now.
+        shared.wake.notify_all();
     }
 }
+
+/// How long a VSync present waits for its frame to reach a drawable. A window
+/// that stops handing out drawables (minimized) must not wedge the frame loop,
+/// so the wait gives up and the loop goes back to drawing freely.
+const PRESENT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct WgpuSurface {
     core: Core,
     /// Owns the present thread, and with it the surface.
     presents: Presents,
+    /// VSync, mirrored here so `present` knows whether to wait for the frame.
+    vsync: bool,
     /// Window the surface draws into. Kept so `release` can reset the view once
     /// the surface's Metal layer is gone (see `gfx::detach_view_layer`).
     window: Arc<Window>,
@@ -1267,6 +1309,7 @@ impl WgpuSurface {
         Ok(Self {
             core,
             presents,
+            vsync: true,
             window,
             format,
             width,
@@ -1289,6 +1332,7 @@ impl WgpuSurface {
     /// The surface belongs to the present thread, so this only publishes the
     /// choice; it takes effect before the next drawable is acquired.
     pub fn set_vsync(&mut self, enabled: bool) -> Result<(), String> {
+        self.vsync = enabled;
         self.presents.set_vsync(enabled);
         Ok(())
     }
@@ -1358,16 +1402,24 @@ impl WgpuSurface {
     }
 
     /// Hand the newest drawn frame to the present thread, which blits it into a
-    /// drawable as soon as the compositor offers one. Returns without waiting: a
-    /// display that cannot take another frame drops frames instead of pacing the
-    /// loop, which is what an OpenGL swap with the interval off does too.
+    /// drawable as soon as the compositor offers one. With VSync off this
+    /// returns without waiting: a display that cannot take another frame drops
+    /// frames instead of pacing the loop, which is what an OpenGL swap with the
+    /// interval off does too. With VSync on it waits for that frame to reach the
+    /// drawable, so the display paces the loop exactly like a blocking OpenGL
+    /// swap does.
     pub fn present(&mut self) -> Result<(), String> {
         if !self.ready {
             return Ok(());
         }
         self.ready = false;
-        if let Some(target) = &self.target {
-            self.presents.submit(target.bind.clone());
+        let bind = match &self.target {
+            Some(target) => target.bind.clone(),
+            None => return Ok(()),
+        };
+        let generation = self.presents.submit(bind);
+        if self.vsync {
+            self.presents.wait_presented(generation, PRESENT_TIMEOUT);
         }
         Ok(())
     }

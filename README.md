@@ -302,16 +302,21 @@ disabledBackends:     # comma-separated backends that failed to start
   frame timer then makes up. Frames can arrive in short bursts after a delayed
   wake, because the lost intervals are recovered. With the limiter off, the
   event loop draws directly instead of going through a redraw-event round
-  trip. With VSync on the swap paces the loop instead, so the rate is the
-  display's refresh rate (55.5 fps on a 60 Hz X display) and a cap above it
-  cannot be reached - that is what VSync means on every backend. The frame cap
-  is ignored while VSync is on, so turning VSync on with a low cap still runs at
-  the display's rate instead of the cap.
-* Presentation is decoupled from drawing. The OpenGL backend draws into the
-  back buffer without swapping and the wgpu backends blit into a drawable
-  only in `present`, so all of a frame's drawing work, its uploads and its
-  command submission can finish before the surface is touched; with VSync on
-  the swap is what paces the loop. Measured at 854x480 with VSync off: the
+  trip. With VSync on the present paces the loop instead: the loop draws from
+  the event loop directly and each frame's present does not return until the
+  display has taken it (OpenGL blocks in the swap; the wgpu backend waits for
+  its present thread to finish the blit), so exactly one frame is drawn per
+  refresh and none is left queued to arrive together with the next one. The
+  rate is the display's refresh rate and a cap above it cannot be reached -
+  that is what VSync means on every backend. The frame cap is ignored while
+  VSync is on, so turning VSync on with a low cap still runs at the display's
+  rate instead of the cap.
+* Presentation is decoupled from drawing while VSync is off. The OpenGL backend
+  draws into the back buffer without swapping and the wgpu backends blit into a
+  drawable only in `present`, so all of a frame's drawing work, its uploads and
+  its command submission can finish before the surface is touched. (With VSync
+  on, `present` waits for the frame, because there the display is the clock.)
+  Measured at 854x480 with VSync off: the
   title screen went from 400 fps with p95 11.7 ms to 1900-2170 fps with
   p50 0.04 ms and p95 0.2-0.4 ms once the swap moved out of the frame; the
   remaining p99 spike is the display's ~60 Hz presentation, about 1 % of

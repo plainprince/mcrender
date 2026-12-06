@@ -3154,11 +3154,24 @@ impl ApplicationHandler for App {
             self.draw(event_loop);
             return;
         }
-        // VSync on: complement-driven mode, one draw per compositor frame
-        // callback. The swap is the only clock, so the frame cap stays
-        // untouched and ignored here.
-        event_loop.set_control_flow(ControlFlow::Wait);
-        window.request_redraw();
+        // VSync on: the present is the clock. Draw from the event loop like the
+        // uncapped path and let `present` block until the display has taken the
+        // frame - OpenGL blocks in the swap, the wgpu backend waits for its
+        // present thread - so exactly one frame is drawn per refresh. Asking
+        // the compositor for a redraw on every iteration instead put a second
+        // clock next to the swap: the two drift, deadlines are missed, and the
+        // frames that were late then arrive together in a burst. The frame cap
+        // stays untouched and ignored here.
+        if self.backend == BackendKind::Software {
+            // The software presenter has no display sync to wait on, so it
+            // keeps the compositor-driven redraw instead of spinning a draw
+            // loop that nothing throttles.
+            event_loop.set_control_flow(ControlFlow::Wait);
+            window.request_redraw();
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Poll);
+        self.draw(event_loop);
     }
 }
 
