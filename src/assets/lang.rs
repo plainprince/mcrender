@@ -15,7 +15,8 @@ pub struct Language {
 }
 
 impl Language {
-    /// `LanguageInfo.getDisplayText`.
+    /// `LanguageInfo.toComponent`: `name (region)`, or just the name when the
+    /// pack metadata has no region.
     pub fn display(&self) -> String {
         if self.region.is_empty() {
             self.name.clone()
@@ -25,10 +26,11 @@ impl Language {
     }
 }
 
-/// Only the locale in use (and `en_us`, the fallback) is parsed. Parsing all
-/// 145 locale files eagerly cost ~300 MB of hash maps for strings the UI never
-/// shows; their names and regions alone are enough for the Language list, so
-/// those are pulled out of the file text without a full JSON parse.
+/// Only the locale in use (and `en_us`, the fallback) is parsed. The Language
+/// list's names and regions come from the pack's `pack.mcmeta` (`language`
+/// section), exactly like 26.3's `LanguageMetadataSection`, so the other 143
+/// files are never opened at startup. Parsing them all eagerly cost ~180 MB of
+/// hash maps for strings the UI never shows.
 pub struct LanguageManager {
     /// Path of every locale, by code.
     files: HashMap<String, PathBuf>,
@@ -66,12 +68,26 @@ impl LanguageManager {
             ));
         };
 
+        // 26.3 takes each locale's name and region from the pack metadata,
+        // not from the `language.name`/`language.region` keys the language
+        // files still carry: `en_us` is "English (US)" in `pack.mcmeta` while
+        // its file's legacy region string says "United States".
+        let metadata = read_language_metadata(&root.join("assets/minecraft/pack.mcmeta"));
         let mut languages = Vec::with_capacity(files.len());
         for (code, path) in &files {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|err| format!("{}: {err}", path.display()))?;
-            let name = json_string_after(&raw, "language.name").unwrap_or_else(|| code.clone());
-            let region = json_string_after(&raw, "language.region").unwrap_or_default();
+            let (name, region) = match metadata.get(code) {
+                Some((name, region)) => (name.clone(), region.clone()),
+                // A locale the metadata does not list (an older tree, or a
+                // pack's own addition) keeps its legacy in-file names.
+                None => {
+                    let raw = std::fs::read_to_string(path)
+                        .map_err(|err| format!("{}: {err}", path.display()))?;
+                    let name =
+                        json_string_after(&raw, "language.name").unwrap_or_else(|| code.clone());
+                    let region = json_string_after(&raw, "language.region").unwrap_or_default();
+                    (name, region)
+                }
+            };
             languages.push(Language {
                 code: code.clone(),
                 name,
@@ -174,8 +190,37 @@ pub fn parse_bytes(raw: &[u8]) -> Result<HashMap<String, String>, serde_json::Er
     serde_json::from_slice(raw)
 }
 
+/// The `language` section of a pack's `pack.mcmeta`: the code → (name, region)
+/// pairs 26.3 builds its language list from. A missing or broken file yields an
+/// empty map, and every locale then falls back to its language file.
+fn read_language_metadata(path: &Path) -> HashMap<String, (String, String)> {
+    let mut languages = HashMap::new();
+    let Ok(raw) = std::fs::read(path) else {
+        return languages;
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        eprintln!("[lang] {}: not valid JSON", path.display());
+        return languages;
+    };
+    let Some(entries) = json.get("language").and_then(|value| value.as_object()) else {
+        return languages;
+    };
+    for (code, entry) in entries {
+        let Some(name) = entry.get("name").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let region = entry
+            .get("region")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        languages.insert(code.clone(), (name.to_owned(), region.to_owned()));
+    }
+    languages
+}
+
 /// Value of a top-level `"key": "string"` pair, without parsing the whole
-/// file. Used for the two `language.*` keys that fill the language list.
+/// file. Used for the legacy `language.*` keys in trees without `pack.mcmeta`
+/// metadata.
 fn json_string_after(raw: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\"");
     let start = raw.find(&needle)? + needle.len();
@@ -263,7 +308,7 @@ pub fn format_args(template: &str, args: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_args, LanguageManager};
+    use super::{format_args, Language, LanguageManager};
     use std::collections::HashMap;
 
     fn manager(strings: &[(&str, &str)]) -> LanguageManager {
@@ -364,6 +409,47 @@ mod tests {
         );
         // And the rest of the file still resolves as before.
         assert_eq!(manager.text_opt("gui.done").as_deref(), Some("Done"));
+    }
+
+    /// The Language list takes its names from `pack.mcmeta`, so `en_us` reads
+    /// "English (US)" even though its language file still says "United
+    /// States"; a locale the metadata omits keeps its in-file names, and a
+    /// metadata entry without a language file is not listed at all.
+    #[test]
+    fn language_names_come_from_pack_metadata() {
+        let dir = std::env::temp_dir().join("mcrender-lang-metadata-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let minecraft = dir.join("assets/minecraft");
+        std::fs::create_dir_all(minecraft.join("lang")).unwrap();
+        std::fs::write(
+            minecraft.join("lang/en_us.json"),
+            r#"{"language.name":"English","language.region":"United States","gui.done":"Done"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            minecraft.join("lang/de_de.json"),
+            r#"{"language.name":"Deutsch","language.region":"Deutschland"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            minecraft.join("pack.mcmeta"),
+            r#"{"language":{"en_us":{"name":"English","region":"US","bidirectional":false},"xx_yy":{"name":"Testish","region":"Testland"}}}"#,
+        )
+        .unwrap();
+
+        let manager = LanguageManager::load(&dir).unwrap();
+        let display = |code: &str| {
+            manager
+                .languages
+                .iter()
+                .find(|language| language.code == code)
+                .map(Language::display)
+        };
+        assert_eq!(display("en_us").as_deref(), Some("English (US)"));
+        assert_eq!(display("de_de").as_deref(), Some("Deutsch (Deutschland)"));
+        assert_eq!(display("xx_yy"), None);
+        assert_eq!(manager.text("gui.done"), "Done");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

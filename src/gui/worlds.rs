@@ -525,7 +525,9 @@ pub fn create_world_widgets(assets: &Assets, ui: Ui, state: &CreateWorldState) -
                 );
                 widgets.disabled_cycle(
                     cheats_rect,
-                    assets.text("selectWorld.allowCommands"),
+                    // 26.3's Create World labels the row `...allowCommands.new`
+                    // ("Allow Commands"); the legacy key still says "Cheats".
+                    assets.text("selectWorld.allowCommands.new"),
                     assets.text(if cheats { "options.on" } else { "options.off" }),
                     CREATE_CHEATS_ID,
                 );
@@ -538,7 +540,7 @@ pub fn create_world_widgets(assets: &Assets, ui: Ui, state: &CreateWorldState) -
                 );
                 widgets.cycle(
                     cheats_rect,
-                    assets.text("selectWorld.allowCommands"),
+                    assets.text("selectWorld.allowCommands.new"),
                     assets.text(if cheats { "options.on" } else { "options.off" }),
                     CREATE_CHEATS_ID,
                 );

@@ -2045,10 +2045,10 @@ pub fn render_language(
                 0xFF00_0000,
             );
         }
-        // Vanilla draws `language.name (language.region)`. The bitmap sheets
-        // and 26.3's unifont cover every script the language list ships; a
-        // name with no glyph at all falls back to the locale code instead of
-        // a row of blank cells.
+        // Vanilla draws `LanguageInfo.toComponent()`: `name (region)` from the
+        // pack metadata. The bitmap sheets and 26.3's unifont cover every
+        // script the list ships; a name with no glyph at all falls back to the
+        // locale code instead of a row of blank cells.
         let display = language.display();
         let label = if assets.font.covers(&display) {
             display

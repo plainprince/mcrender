@@ -11,6 +11,7 @@
 //!   textures/gui/title/background/   (from the asset index)
 //!   lang/*.json                      (from the asset index)
 //!   font/unifont*.zip                (from the asset index)
+//!   pack.mcmeta                      (from the asset index; language names)
 //!   texts/splashes.txt               (from the client jar)
 //! assets/high_contrast/, assets/programmer_art/
 //!   (the built-in packs, unpacked from the index's resourcepack zips)
@@ -106,7 +107,7 @@ const FONT_OBJECTS: [&str; 4] = [
 
 /// Titles likely to be present on disk after a normal start. If any is
 /// missing, the boot screen downloads (or repairs) the whole set.
-const REQUIRED: [&str; 33] = [
+const REQUIRED: [&str; 34] = [
     "assets/minecraft/textures/font/ascii.png",
     "assets/minecraft/textures/gui/sprites/widget/button.png",
     "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png",
@@ -141,6 +142,8 @@ const REQUIRED: [&str; 33] = [
     "assets/minecraft/font/unifont.zip",
     "assets/minecraft/font/unifont_jp.zip",
     "assets/minecraft/font/unifont_pua.zip",
+    // 26.3's language names and regions.
+    "assets/minecraft/pack.mcmeta",
 ];
 
 /// True when the asset tree this renderer needs is on disk *and* came from
@@ -588,6 +591,16 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
                 dest,
             });
         }
+    }
+
+    // The vanilla pack's metadata section carries 26.3's language names and
+    // regions (its `language` object), the list the Language screen shows.
+    if let Some((hash, size)) = index_objects.get("pack.mcmeta") {
+        tasks.push(Task::Object {
+            hash: hash.clone(),
+            size: *size,
+            dest: root.join("assets/minecraft/pack.mcmeta"),
+        });
     }
 
     // 26.3's unifont: the provider JSON and the hex archives are index

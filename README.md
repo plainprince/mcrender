@@ -17,8 +17,9 @@ servers, everything the menu draws:
 
 - the current release's client jar (bitmap font sheets, GUI widget sprites,
   splash text, pack icon) and that version's asset index (title panorama,
-  overlay, every language file, the menu's `sounds.json`, the GNU Unifont
-  archives behind the unicode font, button click and menu music),
+  overlay, every language file, the pack metadata that names the locales, the
+  menu's `sounds.json`, the GNU Unifont archives behind the unicode font,
+  button click and menu music),
 - the two built-in packs `high_contrast` and `programmer_art`, from the
   index's `minecraft/resourcepacks/*.zip`,
 - the menu chrome the jar does not carry (list wash and the two separators)
@@ -344,12 +345,15 @@ disabledBackends:     # comma-separated backends that failed to start
   The generic `gl` fallback also tries GLES 2.0 before desktop 1.2 now,
   because drivers that reject desktop 2.1 can still expose GLES 3.x; taking
   1.2 first silently dropped that backend into fixed function.
-* All 145 locale files from the 26.3 asset index (plus the jar's `en_us`) are listed, and resolve with
-  an `en_us` fallback and support `%s`, `%1$s` and `%%`. Selecting a language
-  retranslates every screen immediately. Only `en_us` and the selected locale
-  are *parsed*: the list needs just each file's `language.name`/`language.region`
-  strings, which are read out of the text without a full parse. Parsing all of
-  them eagerly cost ~180 MB of the process's resident memory.
+* All 145 locale files from the 26.3 asset index (plus the jar's `en_us`) are
+  listed, and resolve with an `en_us` fallback and support `%s`, `%1$s` and
+  `%%`. Selecting a language retranslates every screen immediately. Names and
+  regions come from the pack's `pack.mcmeta` `language` section like 26.3's
+  `LanguageMetadataSection`, so `en_us` reads "English (US)" instead of the
+  legacy "United States" string its language file still carries; only `en_us`
+  and the selected locale are *parsed*, so the other 143 files are never
+  opened at startup. Parsing all of them eagerly cost ~180 MB of the process's
+  resident memory.
 * Text uses the vanilla font providers with per-glyph advances: the bitmap
   sheets (`ascii.png`, `accented.png`, `nonlatin_european.png`) for
   Latin-1, Greek, Cyrillic and Hebrew, plus 26.3's `unihex` providers over the
