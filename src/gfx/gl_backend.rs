@@ -19,7 +19,7 @@ use glow::HasContext;
 use glutin::config::{ConfigTemplateBuilder, GlConfig};
 use glutin::context::{
     ContextApi, ContextAttributesBuilder, GlProfile, NotCurrentGlContext, PossiblyCurrentContext,
-    Version,
+    PossiblyCurrentGlContext as _, Version,
 };
 use glutin::display::{Display, DisplayApiPreference, GlDisplay};
 use glutin::surface::{GlSurface as _, SwapInterval, WindowSurface};
@@ -461,6 +461,27 @@ impl GlSurface {
         Err(errors.join("; "))
     }
 
+    /// Tear the context down before another backend takes the window.
+    ///
+    /// The context is made not current first: CGL otherwise keeps it current
+    /// for the main thread, and wgpu installs its `CAMetalLayer` on the same
+    /// view right afterwards. Then the fields go in the order they must:
+    /// the window surface, the context, the display.
+    pub fn release(self) {
+        let Self {
+            surface,
+            context,
+            _display,
+            ..
+        } = self;
+        if let Err(err) = context.make_not_current_in_place() {
+            eprintln!("[gl] cannot clear the current context: {err}");
+        }
+        drop(surface);
+        drop(context);
+        drop(_display);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create(
         window: &Arc<Window>,
@@ -471,6 +492,13 @@ impl GlSurface {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        // A view a previous wgpu backend made layer-hosting (it leaves its
+        // `CAMetalLayer` on the view) neither shows GL presents nor completes
+        // `flushBuffer`, which is the window-freezing hang after a Metal
+        // session. Put the view back to the state a fresh GL run has before
+        // this context attaches to it.
+        #[cfg(target_os = "macos")]
+        crate::gfx::detach_view_layer(window);
         let raw_display = window
             .display_handle()
             .map_err(|err| format!("display handle: {err}"))?

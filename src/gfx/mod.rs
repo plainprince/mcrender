@@ -126,6 +126,43 @@ impl BackendKind {
     }
 }
 
+/// Give the window's `NSView` back the drawing path it has in a fresh run:
+/// no layer, and not layer-backed.
+///
+/// wgpu's macOS surface does not own the view's layer. `raw-window-metal`
+/// installs a `CAMetalLayer` as the view's layer and leaves it attached for the
+/// window's whole lifetime, and a layer-hosting view stops drawing through
+/// AppKit's normal path. An OpenGL context that attaches to that view next
+/// swaps into a surface nothing composites (the window keeps the last Metal
+/// frame and never updates again), and CGL can block in `flushBuffer` waiting
+/// for a swap the window server will not complete - a hang with the process
+/// still alive. Resetting the view is what makes a GL context work after a
+/// Metal session; the next wgpu backend installs a fresh layer of its own.
+///
+/// Only called on the main thread, where every backend switch runs.
+#[cfg(target_os = "macos")]
+pub fn detach_view_layer(window: &winit::window::Window) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `ns_view` is this window's live view, and winit only hands the
+    // handle out on the main thread. `setLayer:` and `setWantsLayer:` are plain
+    // AppKit accessors; a null layer is the documented way to remove a view's
+    // layer, and `wantsLayer: NO` takes the view back out of layer-hosting mode.
+    unsafe {
+        let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+        let _: () = msg_send![view, setLayer: std::ptr::null_mut::<AnyObject>()];
+        let _: () = msg_send![view, setWantsLayer: Bool::NO];
+    }
+}
+
 /// Whether fixed-function OpenGL 1.x can be offered at all. Apple's driver is
 /// broken for it, so macOS never lists, parses or falls back to it.
 pub const fn gl1_available() -> bool {

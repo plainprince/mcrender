@@ -4,7 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::{self, JoinHandle};
 
 use winit::window::Window;
 
@@ -169,10 +170,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Copies the finished frame into the drawable. A render pass rather than
-/// `copy_texture_to_texture` because a surface texture is only guaranteed to be
-/// usable as a render attachment, and `textureLoad` at the fragment's own pixel
-/// keeps the copy exact.
+/// Copies the finished frame into the drawable.
 const BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var frame: texture_2d<f32>;
 
@@ -639,31 +637,7 @@ impl Core {
 
     /// Copy a finished frame into `view`, which is the drawable.
     fn blit(&self, bind: &wgpu::BindGroup, view: &wgpu::TextureView) -> wgpu::CommandBuffer {
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("present"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("present pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.blit_pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        encoder.finish()
+        blit(&self.device, &self.blit_pipeline, bind, view)
     }
 
     fn panorama(&mut self, chain: &Arc<PanoramaFaces>) -> u64 {
@@ -873,19 +847,282 @@ impl Core {
     }
 }
 
-pub struct WgpuSurface {
-    core: Core,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+/// Copy a finished frame into `view`, which is the drawable. A render pass
+/// rather than `copy_texture_to_texture` because a surface texture is only
+/// guaranteed to be usable as a render attachment, and `textureLoad` at the
+/// fragment's own pixel keeps the copy exact.
+fn blit(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    bind: &wgpu::BindGroup,
+    view: &wgpu::TextureView,
+) -> wgpu::CommandBuffer {
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("present"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("present pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.finish()
+}
+
+/// The device-side parts the present thread needs: it only blits a finished
+/// frame into a drawable.
+#[derive(Clone)]
+struct PresentGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::RenderPipeline,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+struct State {
+    /// Bumped by `WgpuSurface::present` for every frame the loop finishes.
+    generation: u64,
+    /// The newest generation the present thread has put in a drawable.
+    presented: u64,
+    /// Blits the newest finished frame. Replaced when the frame texture is
+    /// recreated for a new size.
+    frame: Option<wgpu::BindGroup>,
+    /// Size and mode the surface should be configured to.
     width: u32,
     height: u32,
-    /// The last frame `render` produced. It stays on the GPU until the
-    /// compositor asks for a redraw (`present`), so acquiring a drawable never
-    /// happens on the frame loop. The OpenGL and software backends split draw
-    /// and present the same way; without it the window server paces the loop
-    /// and an uncapped run reads a fraction of what the loop can do.
+    vsync: bool,
+    stop: bool,
+}
+
+/// Presentation on its own thread.
+///
+/// A drawable only becomes available once per refresh: `get_current_texture`
+/// blocks for a whole frame interval, measured at 7.9 ms of an 8.3 ms frame on
+/// an M2 Max, because the compositor hands out one drawable per refresh however
+/// the surface is configured. Clearing the layer's `displaySyncEnabled` and
+/// asking for `PresentMode::Immediate` change nothing, and a bigger drawable
+/// pool only moves the wait. Drawing a frame into a drawable on the loop
+/// therefore pins an uncapped run to the refresh rate - Metal sat at exactly
+/// 120 fps while OpenGL, whose swap does not wait, reached 1500 - however much
+/// GPU headroom is left.
+///
+/// The frame texture and its blit exist so the two halves can be split: `render`
+/// draws into the backend's own texture and returns, and this thread blits the
+/// newest finished frame into a drawable whenever the compositor offers one.
+/// Frames drawn while a blit is in flight are superseded by the next one, so a
+/// slow display costs dropped frames, not a stalled loop - the same split the
+/// software backend's `PresentWorker` makes for the same reason.
+///
+/// This is not a free lunch: a present holds a slot in the device's one command
+/// queue until its drawable is displayed, so submits made while it is pending
+/// wait, and the queue keeps the loop from its 4000 fps draw-only ceiling. It is
+/// still worth 3x the refresh rate (120 -> ~390 fps here) and it does not scale
+/// with the window size, since the wait is the display's, not the GPU's.
+struct Presents {
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Presents {
+    fn start(
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+        gpu: PresentGpu,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                generation: 0,
+                presented: 0,
+                frame: None,
+                width: config.width,
+                height: config.height,
+                vsync: true,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+        });
+        let worker = shared.clone();
+        let thread = thread::Builder::new()
+            .name("present".to_owned())
+            .spawn(move || run_present(surface, config, gpu, worker))
+            .map_err(|err| format!("present thread: {err}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    /// Hand the newest finished frame over. Never waits: a frame the display has
+    /// no drawable for is dropped when the next one arrives.
+    fn submit(&self, frame: wgpu::BindGroup) {
+        let mut state = self.shared.state.lock().expect("present state");
+        state.frame = Some(frame);
+        state.generation += 1;
+        drop(state);
+        self.shared.wake.notify_one();
+    }
+
+    fn resize(&self, width: u32, height: u32) {
+        let mut state = self.shared.state.lock().expect("present state");
+        state.width = width;
+        state.height = height;
+        drop(state);
+        self.shared.wake.notify_one();
+    }
+
+    fn set_vsync(&self, enabled: bool) {
+        let mut state = self.shared.state.lock().expect("present state");
+        state.vsync = enabled;
+        drop(state);
+        self.shared.wake.notify_one();
+    }
+
+    /// Wait for the thread to stop and let it drop the surface, so the window's
+    /// Metal layer is gone before the next backend touches the view.
+    fn stop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().expect("present state");
+            state.stop = true;
+        }
+        self.shared.wake.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Presents {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_present(
+    surface: wgpu::Surface<'static>,
+    mut config: wgpu::SurfaceConfiguration,
+    gpu: PresentGpu,
+    shared: Arc<Shared>,
+) {
+    let trace = std::env::var_os("MCRENDER_TRACE").is_some();
+    loop {
+        // Apply a size or vsync change before asking for a drawable.
+        let (width, height, vsync) = {
+            let state = shared.state.lock().expect("present state");
+            (state.width, state.height, state.vsync)
+        };
+        let mode = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if config.width != width || config.height != height || config.present_mode != mode {
+            config.width = width;
+            config.height = height;
+            config.present_mode = mode;
+            surface.configure(&gpu.device, &config);
+        }
+
+        // Wait for a frame the display has not seen yet. Everything the loop
+        // drew while the last blit was in flight collapses into this one.
+        let (frame, generation) = {
+            let mut state = shared.state.lock().expect("present state");
+            loop {
+                if state.generation != state.presented {
+                    break;
+                }
+                if state.stop {
+                    return;
+                }
+                state = shared.wake.wait(state).expect("present state");
+            }
+            (state.frame.clone(), state.generation)
+        };
+        let Some(frame) = frame else {
+            continue;
+        };
+
+        let t_acquire = std::time::Instant::now();
+        let output = match surface.get_current_texture() {
+            Ok(output) => output,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                surface.configure(&gpu.device, &config);
+                match surface.get_current_texture() {
+                    Ok(output) => output,
+                    Err(err) => {
+                        if trace {
+                            eprintln!("[trace] wgpu present: {err}");
+                        }
+                        thread::sleep(std::time::Duration::from_millis(4));
+                        continue;
+                    }
+                }
+            }
+            // A window minimized or moved off the display stops handing out
+            // drawables for a while. Nothing about that is the frame loop's
+            // problem, so wait it out instead of tearing the thread down.
+            Err(err) => {
+                if trace {
+                    eprintln!("[trace] wgpu present: {err}");
+                }
+                thread::sleep(std::time::Duration::from_millis(4));
+                continue;
+            }
+        };
+        let acquire = t_acquire.elapsed();
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let t_blit = std::time::Instant::now();
+        let command = blit(&gpu.device, &gpu.pipeline, &frame, &view);
+        gpu.queue.submit([command]);
+        output.present();
+        if trace {
+            eprintln!(
+                "[trace] wgpu acquire {:.2} blit {:.2} ms",
+                acquire.as_secs_f64() * 1000.0,
+                t_blit.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+
+        let mut state = shared.state.lock().expect("present state");
+        state.presented = generation;
+    }
+}
+
+pub struct WgpuSurface {
+    core: Core,
+    /// Owns the present thread, and with it the surface.
+    presents: Presents,
+    /// Window the surface draws into. Kept so `release` can reset the view once
+    /// the surface's Metal layer is gone (see `gfx::detach_view_layer`).
+    window: Arc<Window>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    /// The last frame `render` produced. It stays on the GPU until the present
+    /// thread blits it, so nothing about a drawable is touched by the frame
+    /// loop. The OpenGL and software backends split draw and present the same
+    /// way; without it the window server paces the loop and an uncapped run
+    /// reads a fraction of what the loop can do.
     target: Option<PresentTarget>,
-    /// True when `target` holds a frame `present` has not copied yet.
+    /// True when `target` holds a frame `present` has not handed over yet.
     ready: bool,
 }
 
@@ -908,20 +1145,29 @@ impl WgpuSurface {
     /// field order and to the driver's lazy release, so a switch can build the
     /// next context while the old device — and, on macOS, the `CAMetalLayer`
     /// attached to the view — is still alive. Releasing explicitly drops the
-    /// presented frame, detaches the surface from the window and destroys the
-    /// device, so the next backend starts from a clean window.
+    /// presented frame, releases the surface and its layer, resets the view and
+    /// destroys the device, so the next backend starts from a clean window.
     pub fn release(self) {
         println!("[wgpu] released {}", self.name());
         let Self {
             core,
-            surface,
+            presents,
             target,
+            window: _window,
             ..
         } = self;
         drop(target);
-        // The swapchain goes first: dropping the surface removes the layer from
-        // the window, which is what lets a GL context attach to it on macOS.
-        drop(surface);
+        // The present thread goes first: it owns the surface, and stopping it
+        // drops the swapchain there, which releases the drawables and the
+        // layer's reference to the view.
+        drop(presents);
+        // wgpu never takes the layer back off the view `raw-window-metal`
+        // attached it to, and a layer-hosting view stops drawing through
+        // AppKit. Leaving that layer behind is what makes the next backend (a
+        // GL context especially) hang on a window that keeps the last Metal
+        // frame; give the view back the state a fresh run has.
+        #[cfg(target_os = "macos")]
+        crate::gfx::detach_view_layer(&_window);
         core.release();
     }
 
@@ -1000,14 +1246,29 @@ impl WgpuSurface {
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            // One frame of latency: wgpu hands the Metal layer two drawables
+            // instead of three. A present holds a command-queue slot until its
+            // drawable is displayed, and every submit behind it waits, so the
+            // smaller pool keeps that wait off the frame loop more often
+            // (measured: 379 fps against 232 with the default of 2 on an M2
+            // Max, both up from 120 when the loop acquired drawables itself).
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
+        let core = Core::new(adapter.get_info().backend, device, queue, format);
+        let gpu = PresentGpu {
+            device: core.device.clone(),
+            queue: core.queue.clone(),
+            pipeline: core.blit_pipeline.clone(),
+        };
+        let presents = Presents::start(surface, config, gpu)?;
+
         Ok(Self {
-            core: Core::new(adapter.get_info().backend, device, queue, format),
-            surface,
-            config,
+            core,
+            presents,
+            window,
+            format,
             width,
             height,
             target: None,
@@ -1025,13 +1286,10 @@ impl WgpuSurface {
         }
     }
 
+    /// The surface belongs to the present thread, so this only publishes the
+    /// choice; it takes effect before the next drawable is acquired.
     pub fn set_vsync(&mut self, enabled: bool) -> Result<(), String> {
-        self.config.present_mode = if enabled {
-            wgpu::PresentMode::AutoVsync
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        };
-        self.surface.configure(&self.core.device, &self.config);
+        self.presents.set_vsync(enabled);
         Ok(())
     }
 
@@ -1041,9 +1299,7 @@ impl WgpuSurface {
         }
         self.width = width;
         self.height = height;
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.core.device, &self.config);
+        self.presents.resize(width, height);
     }
 
     /// Draw the frame into this backend's own texture. Presentation is
@@ -1070,7 +1326,7 @@ impl WgpuSurface {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.config.format,
+                format: self.format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -1091,64 +1347,27 @@ impl WgpuSurface {
         let t_draw = std::time::Instant::now();
         let command = self.core.encode(frame, &target.view);
         self.core.queue.submit([command]);
-        let draw = t_draw.elapsed();
         self.ready = true;
         if trace {
             eprintln!(
                 "[trace] wgpu draw {:.2} ms",
-                draw.as_secs_f64() * 1000.0
+                t_draw.elapsed().as_secs_f64() * 1000.0
             );
         }
         Ok(())
     }
 
-    /// Copy the newest drawn frame into a drawable, once per drawn frame. A
-    /// surface whose drawable pool is empty waits here for the window server,
-    /// which is how a display paces the loop; the app never presents on a
-    /// schedule of its own, because a present that misses the commit window
-    /// makes the compositor show one frame twice and then skip one.
+    /// Hand the newest drawn frame to the present thread, which blits it into a
+    /// drawable as soon as the compositor offers one. Returns without waiting: a
+    /// display that cannot take another frame drops frames instead of pacing the
+    /// loop, which is what an OpenGL swap with the interval off does too.
     pub fn present(&mut self) -> Result<(), String> {
         if !self.ready {
             return Ok(());
         }
-        let trace = std::env::var_os("MCRENDER_TRACE").is_some();
         self.ready = false;
-        let Some(target) = self.target.as_ref() else {
-            return Ok(());
-        };
-        let t_acquire = std::time::Instant::now();
-        let output = match self.surface.get_current_texture() {
-            Ok(output) => output,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.core.device, &self.config);
-                self.surface
-                    .get_current_texture()
-                    .map_err(|err| format!("surface: {err}"))?
-            }
-            Err(err) => return Err(format!("surface: {err}")),
-        };
-        let acquire = t_acquire.elapsed();
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let t_blit = std::time::Instant::now();
-        let command = self.core.blit(&target.bind, &view);
-        self.core.queue.submit([command]);
-        let blit = t_blit.elapsed();
-        let t_present = std::time::Instant::now();
-        output.present();
-        let present = t_present.elapsed();
-        if trace {
-            let total = acquire + blit + present;
-            if total.as_micros() > 800 {
-                eprintln!(
-                    "[trace] wgpu acquire {:.2} blit {:.2} present {:.2} = {:.2} ms",
-                    acquire.as_secs_f64() * 1000.0,
-                    blit.as_secs_f64() * 1000.0,
-                    present.as_secs_f64() * 1000.0,
-                    total.as_secs_f64() * 1000.0
-                );
-            }
+        if let Some(target) = &self.target {
+            self.presents.submit(target.bind.clone());
         }
         Ok(())
     }

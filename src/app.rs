@@ -1537,14 +1537,13 @@ impl App {
         if let Err(err) = renderer.render(&frame) {
             eprintln!("[render] {err}");
         }
-        // One present per drawn frame, exactly like an OpenGL swap. A surface
-        // whose drawable pool is empty waits here for the window server, which
-        // is also how the display paces the loop: on Metal the third drawable
-        // in flight blocks `nextDrawable` until the next refresh commits one.
-        // Presenting on a hand-rolled schedule instead only moves that wait
-        // off the refresh: presents that miss the commit window leave the
-        // compositor showing the same frame twice and then jumping, which is
-        // visible as judder, so the surface's own pace is left alone.
+        // One present per drawn frame, exactly like an OpenGL swap. How long a
+        // present takes is the backend's business: Metal's compositor hands out
+        // one drawable per refresh, so the wgpu backend blits on its own thread
+        // and returns here without waiting. Presenting on a hand-rolled
+        // schedule instead only moves that wait off the refresh: presents that
+        // miss the commit window leave the compositor showing the same frame
+        // twice and then jumping, which is visible as judder.
         if let Some(window) = &window {
             window.pre_present_notify();
         }
@@ -3063,7 +3062,11 @@ impl ApplicationHandler for App {
                 trim_heap();
             }
         }
-        if self.settings.max_fps < MAX_FPS_UNLIMITED {
+        // VSync outranks the frame cap: the swap already paces the loop to the
+        // display, so a cap below the refresh rate would only add missed
+        // deadlines, and one above it cannot be reached. Only a VSync-off run
+        // is frame limited.
+        if !self.settings.vsync && self.settings.max_fps < MAX_FPS_UNLIMITED {
             let budget = Duration::from_secs_f64(1.0 / self.settings.max_fps.max(1) as f64);
             let now = Instant::now();
             // A slot the last frame overran is skipped, never replayed.
@@ -3094,15 +3097,18 @@ impl ApplicationHandler for App {
             return;
         }
         if self.settings.max_fps >= MAX_FPS_UNLIMITED && !self.settings.vsync {
-            // No cap and no VSync: draw continuously from the event loop,
-            // one present per frame. On a surface that blocks (Metal) this
-            // settles at the display's refresh rate; on one that does not
-            // (Vulkan mailbox, GL without vsync) it reports the loop's rate.
+            // No cap and no VSync: draw continuously from the event loop, one
+            // present per frame. A surface that blocks on a drawable still
+            // settles at the display's refresh rate; one whose present does not
+            // wait (GL without vsync, Vulkan mailbox, Metal through the wgpu
+            // backend's present thread) reports the loop's rate.
             event_loop.set_control_flow(ControlFlow::Poll);
             self.draw(event_loop);
             return;
         }
-        // Complement-driven mode: one draw per compositor frame callback.
+        // VSync on: complement-driven mode, one draw per compositor frame
+        // callback. The swap is the only clock, so the frame cap stays
+        // untouched and ignored here.
         event_loop.set_control_flow(ControlFlow::Wait);
         window.request_redraw();
     }

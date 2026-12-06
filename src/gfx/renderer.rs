@@ -95,13 +95,16 @@ impl Renderer {
     /// A switch has to leave no backend context behind: a live wgpu device and
     /// a fresh GL context (or the reverse) cannot sensibly share a window, and
     /// every retained context costs its driver's memory. `WgpuSurface` drops
-    /// its surface and destroys its device explicitly; the GL surface already
-    /// declares its fields in teardown order (surface, context, display).
+    /// its surface and destroys its device explicitly, and both GPU backends
+    /// reset the window's view on macOS (wgpu leaves its `CAMetalLayer`
+    /// attached, and a view left layer-hosting is what wedges a GL context
+    /// that takes over). The GL surface makes its context not current, then
+    /// drops surface, context and display in that order.
     pub fn release(self) {
         match self {
             Self::Software { presenter, .. } => drop(presenter),
             Self::Wgpu(surface) => surface.release(),
-            Self::Gl(surface) => drop(surface),
+            Self::Gl(surface) => surface.release(),
         }
     }
 

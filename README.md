@@ -274,7 +274,11 @@ disabledBackends:     # comma-separated backends that failed to start
   context is released first (its surface is detached and a wgpu device is
   destroyed explicitly; two contexts cannot share one window), the new
   backend is created on the same window, and the process, its window and
-  everything it holds keep running. Only a changed Graphics choice does this;
+  everything it holds keep running. On macOS the release also resets the
+  view's layer: `raw-window-metal` installs a `CAMetalLayer` on the view and
+  wgpu leaves it there, and a layer-hosting view neither shows an OpenGL
+  context's presents nor completes its `flushBuffer` - repeated Metal/OpenGL
+  switching froze the window that way. Only a changed Graphics choice does this;
   the other video settings are applied without touching the renderer. Nothing
   is relaunched, so a shell running the game keeps its job, its log and any
   live connections. macOS swaps contexts on the live window too: the main
@@ -300,7 +304,9 @@ disabledBackends:     # comma-separated backends that failed to start
   event loop draws directly instead of going through a redraw-event round
   trip. With VSync on the swap paces the loop instead, so the rate is the
   display's refresh rate (55.5 fps on a 60 Hz X display) and a cap above it
-  cannot be reached - that is what VSync means on every backend.
+  cannot be reached - that is what VSync means on every backend. The frame cap
+  is ignored while VSync is on, so turning VSync on with a low cap still runs at
+  the display's rate instead of the cap.
 * Presentation is decoupled from drawing. The OpenGL backend draws into the
   back buffer without swapping and the wgpu backends blit into a drawable
   only in `present`, so all of a frame's drawing work, its uploads and its
