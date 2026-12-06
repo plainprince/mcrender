@@ -7,6 +7,7 @@
 //! the built-in game's GUI art, refreshed by [`Assets::reload_textures`] when
 //! the stack changes.
 
+pub mod arabic;
 pub mod download;
 pub mod font;
 pub mod lang;
@@ -225,7 +226,7 @@ pub struct PanoramaSet {
 
 /// Pack paths that make up the GUI chrome. Preloaded together so the first
 /// frame after a pack change does not decode one texture at a time.
-const GUI_TEXTURES: [&str; 37] = [
+const GUI_TEXTURES: [&str; 39] = [
     "textures/gui/sprites/widget/button.png",
     "textures/gui/sprites/widget/button_highlighted.png",
     "textures/gui/sprites/widget/button_disabled.png",
@@ -253,6 +254,8 @@ const GUI_TEXTURES: [&str; 37] = [
     "textures/gui/sprites/widget/tab_selected_highlighted.png",
     "textures/gui/sprites/widget/text_field.png",
     "textures/gui/sprites/widget/text_field_highlighted.png",
+    "textures/gui/sprites/widget/scroller.png",
+    "textures/gui/sprites/widget/scroller_background.png",
     "textures/gui/sprites/widget/checkbox.png",
     "textures/gui/sprites/widget/checkbox_highlighted.png",
     "textures/gui/sprites/widget/checkbox_selected.png",
@@ -334,6 +337,10 @@ pub struct Assets {
     pub tab_selected_highlighted: Arc<Texture>,
     pub text_field: Arc<Texture>,
     pub text_field_highlighted: Arc<Texture>,
+    /// `AbstractScrollArea`'s 6x32 nine-slice pair: the light scroller with its
+    /// 1 px bottom/right inset, and the black track behind it.
+    pub scroller: Arc<Texture>,
+    pub scroller_background: Arc<Texture>,
     /// `Checkbox`'s 20x20 sprites: plain, hovered, selected, selected+hovered.
     pub checkbox: Arc<Texture>,
     pub checkbox_highlighted: Arc<Texture>,
@@ -388,6 +395,8 @@ struct Resolved {
     tab_selected_highlighted: Arc<Texture>,
     text_field: Arc<Texture>,
     text_field_highlighted: Arc<Texture>,
+    scroller: Arc<Texture>,
+    scroller_background: Arc<Texture>,
     checkbox: Arc<Texture>,
     checkbox_highlighted: Arc<Texture>,
     checkbox_selected: Arc<Texture>,
@@ -478,6 +487,8 @@ impl Assets {
             tab_selected_highlighted: resolved.tab_selected_highlighted,
             text_field: resolved.text_field,
             text_field_highlighted: resolved.text_field_highlighted,
+            scroller: resolved.scroller,
+            scroller_background: resolved.scroller_background,
             checkbox: resolved.checkbox,
             checkbox_highlighted: resolved.checkbox_highlighted,
             checkbox_selected: resolved.checkbox_selected,
@@ -524,6 +535,8 @@ impl Assets {
         self.tab_selected_highlighted = resolved.tab_selected_highlighted;
         self.text_field = resolved.text_field;
         self.text_field_highlighted = resolved.text_field_highlighted;
+        self.scroller = resolved.scroller;
+        self.scroller_background = resolved.scroller_background;
         self.checkbox = resolved.checkbox;
         self.checkbox_highlighted = resolved.checkbox_highlighted;
         self.checkbox_selected = resolved.checkbox_selected;
@@ -796,6 +809,8 @@ fn resolve(textures: &Arc<TextureManager>, root: &Path) -> Result<Resolved, Stri
         text_field_highlighted: texture(
             "textures/gui/sprites/widget/text_field_highlighted.png",
         )?,
+        scroller: texture("textures/gui/sprites/widget/scroller.png")?,
+        scroller_background: texture("textures/gui/sprites/widget/scroller_background.png")?,
         checkbox: texture("textures/gui/sprites/widget/checkbox.png")?,
         checkbox_highlighted: texture("textures/gui/sprites/widget/checkbox_highlighted.png")?,
         checkbox_selected: texture("textures/gui/sprites/widget/checkbox_selected.png")?,

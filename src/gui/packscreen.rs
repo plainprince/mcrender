@@ -611,6 +611,7 @@ pub fn render_packs(
             &state.search,
             Some(&assets.text("gui.packSelection.search")),
             menu::SEARCH_HINT,
+            true,
             focused == Some(SEARCH_ID),
             state.search.chars().count(),
         );

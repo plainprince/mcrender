@@ -13,6 +13,7 @@
 //! vanilla bakes them (`GlyphBitmap.getOversample() == 2`), and the texture is
 //! only built when the character is first drawn.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -249,21 +250,27 @@ impl Font {
     }
 
     pub fn width(&self, text: &str) -> i32 {
-        text.chars().map(|ch| self.advance(ch)).sum()
+        // Arabic is measured after shaping, because a lam-alef pair is one
+        // glyph in vanilla and two code points in the translation.
+        let shaped = crate::assets::arabic::shape(text);
+        shaped.chars().map(|ch| self.advance(ch)).sum()
     }
 
     /// True when every character has a glyph. The three bitmap sheets cover
     /// Latin, Greek and Cyrillic (and Latin-1 punctuation); 26.3's unifont
     /// covers the scripts that need it, CJK and Hangul included.
     pub fn covers(&self, text: &str) -> bool {
-        text.chars()
+        let shaped = crate::assets::arabic::shape(text);
+        shaped
+            .chars()
             .all(|ch| ch == ' ' || self.glyphs.contains_key(&ch) || self.unihex.contains_key(&ch))
     }
 
     /// Width of [`draw_bold`](Self::draw_bold), which adds a pixel of gap after
     /// every character.
     pub fn width_bold(&self, text: &str) -> i32 {
-        self.width(text) + text.chars().count() as i32
+        let shaped = crate::assets::arabic::shape(text);
+        self.width(shaped.as_ref()) + shaped.chars().count() as i32
     }
 
     /// Greedy word wrap, like vanilla's `Font.split`: break on spaces, and cut
@@ -344,6 +351,52 @@ impl Font {
         self.render_spaced(painter, text, x + 1, y, color, 1);
     }
 
+    /// Italic text: vanilla slants a glyph by shifting the top edge of its
+    /// quad one pixel to the right, so the bitmap itself is never re-baked or
+    /// mirrored.
+    pub fn draw_italic(
+        &self,
+        painter: &mut Painter,
+        text: &str,
+        x: i32,
+        y: i32,
+        color: u32,
+        shadow: bool,
+    ) {
+        if shadow {
+            self.render_italic(painter, text, x + 1, y + 1, shadow_color(color));
+        }
+        self.render_italic(painter, text, x, y, color);
+    }
+
+    fn render_italic(&self, painter: &mut Painter, text: &str, x0: i32, y0: i32, color: u32) {
+        let visual = visual_order(text);
+        let text = visual.as_ref();
+        let mut pen = 0;
+        for ch in text.chars() {
+            let advance = self.advance(ch);
+            if let Some(glyph) = self.glyph(ch) {
+                let texture = &glyph.texture;
+                let x = (x0 + pen) as f32;
+                let y = (y0 + glyph.top) as f32;
+                let w = glyph.draw_w as f32;
+                let h = glyph.draw_h as f32;
+                let u0 = glyph.x / texture.width as f32;
+                let v0 = glyph.y / texture.height as f32;
+                let u1 = (glyph.x + glyph.w) / texture.width as f32;
+                let v1 = (glyph.y + glyph.h) / texture.height as f32;
+                painter.textured(
+                    texture,
+                    [[x + 1.0, y], [x + w + 1.0, y], [x + w, y + h], [x, y + h]],
+                    [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
+                    color,
+                    Filter::Nearest,
+                );
+            }
+            pen += advance;
+        }
+    }
+
     pub fn draw_centered(
         &self,
         painter: &mut Painter,
@@ -370,6 +423,8 @@ impl Font {
         color: u32,
         shadow: bool,
     ) {
+        let visual = visual_order(text);
+        let text = visual.as_ref();
         let width = self.width(text) as f32;
         let (sin, cos) = angle.sin_cos();
         let mut pass = |dx: f32, dy: f32, tint: u32| {
@@ -432,6 +487,8 @@ impl Font {
         color: u32,
         gap: i32,
     ) {
+        let visual = visual_order(text);
+        let text = visual.as_ref();
         let mut pen = 0;
         for ch in text.chars() {
             let advance = self.advance(ch);
@@ -637,6 +694,418 @@ fn rightmost_opaque(texture: &Texture, x: f32, y: f32, width: f32, height: f32) 
     0
 }
 
+/// UAX #9 classes a single-line menu string can contain. Embeddings and
+/// isolates never appear in translation files, so the rules below stop at the
+/// weak/neutral ones vanilla's ICU pass applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BidiClass {
+    L,
+    R,
+    Al,
+    En,
+    An,
+    Et,
+    Es,
+    Cs,
+    Nsm,
+    Ws,
+    On,
+}
+
+/// Visual order for one line, after Arabic shaping.
+///
+/// Vanilla runs ICU bidi (`FormattedBidiReorder`) over every string. A
+/// string's base direction is the direction of its first strong character
+/// (ICU's `DIRECTION_DEFAULT_*`), so an Arabic name reads right to left in an
+/// English list while "English (US)" stays left to right on an Arabic screen.
+/// Right-to-left runs are reversed character by character and their mirrored
+/// characters swapped (`UCharacter.getMirror`), which is what keeps "(" on the
+/// correct side; ICU also keeps European/Arabic numbers in their own
+/// left-to-right run, so "120" never comes out as "021".
+fn visual_order(text: &str) -> Cow<'_, str> {
+    // 26.3 shapes Arabic before bidi, so the presentation forms (not the
+    // logical letters) are what gets reordered.
+    let shaped = crate::assets::arabic::shape(text);
+    let text = shaped.as_ref();
+    if !text.chars().any(is_right_to_left) {
+        return shaped;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (resolved, base_right_to_left) = resolve_bidi(&chars);
+
+    let mut runs: Vec<(bool, usize, usize)> = Vec::new();
+    let mut start = 0;
+    for index in 1..=chars.len() {
+        if index == chars.len() || resolved[index] != resolved[start] {
+            runs.push((resolved[start], start, index));
+            start = index;
+        }
+    }
+    if base_right_to_left {
+        runs.reverse();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    for (right_to_left, start, end) in runs {
+        if right_to_left {
+            for &ch in chars[start..end].iter().rev() {
+                out.push(mirror(ch));
+            }
+        } else {
+            out.extend(&chars[start..end]);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Resolve every character to LTR or RTL, and report the paragraph direction.
+fn resolve_bidi(chars: &[char]) -> (Vec<bool>, bool) {
+    let count = chars.len();
+    let mut classes: Vec<BidiClass> = chars.iter().map(|&ch| bidi_class(ch)).collect();
+    let mut base_right_to_left = false;
+    for class in &classes {
+        match class {
+            BidiClass::L => break,
+            BidiClass::R | BidiClass::Al => {
+                base_right_to_left = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let base = if base_right_to_left {
+        BidiClass::R
+    } else {
+        BidiClass::L
+    };
+
+    // W1: combining marks take the class of the character before them.
+    for index in 0..count {
+        if classes[index] == BidiClass::Nsm {
+            classes[index] = if index == 0 {
+                base
+            } else {
+                classes[index - 1]
+            };
+        }
+    }
+    // W2: a European number after an Arabic letter becomes Arabic (AN).
+    for index in 0..count {
+        if classes[index] == BidiClass::En {
+            for previous in (0..index).rev() {
+                match classes[previous] {
+                    BidiClass::Al => {
+                        classes[index] = BidiClass::An;
+                        break;
+                    }
+                    BidiClass::L | BidiClass::R => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    // W3: Arabic letters resolve as ordinary right-to-left.
+    for class in &mut classes {
+        if *class == BidiClass::Al {
+            *class = BidiClass::R;
+        }
+    }
+    // W4: separators between two numbers take the number class.
+    for index in 1..count.saturating_sub(1) {
+        if classes[index] == BidiClass::Es
+            && classes[index - 1] == BidiClass::En
+            && classes[index + 1] == BidiClass::En
+        {
+            classes[index] = BidiClass::En;
+        }
+        if classes[index] == BidiClass::Cs {
+            if classes[index - 1] == BidiClass::En && classes[index + 1] == BidiClass::En {
+                classes[index] = BidiClass::En;
+            } else if classes[index - 1] == BidiClass::An && classes[index + 1] == BidiClass::An {
+                classes[index] = BidiClass::An;
+            }
+        }
+    }
+    // W5: terminators adjacent to a European number join it (so "100%" is one
+    // left-to-right run).
+    let mut index = 0;
+    while index < count {
+        if classes[index] == BidiClass::Et {
+            let start = index;
+            while index < count && classes[index] == BidiClass::Et {
+                index += 1;
+            }
+            if (start > 0 && classes[start - 1] == BidiClass::En)
+                || (index < count && classes[index] == BidiClass::En)
+            {
+                for class in &mut classes[start..index] {
+                    *class = BidiClass::En;
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    // W6: remaining separators and terminators are neutral.
+    for class in &mut classes {
+        if matches!(
+            class,
+            BidiClass::Es | BidiClass::Et | BidiClass::Cs
+        ) {
+            *class = BidiClass::On;
+        }
+    }
+    // W7: a European number after a Latin letter becomes Latin.
+    for index in 0..count {
+        if classes[index] == BidiClass::En {
+            for previous in (0..index).rev() {
+                match classes[previous] {
+                    BidiClass::L => {
+                        classes[index] = BidiClass::L;
+                        break;
+                    }
+                    BidiClass::R => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // N0: paired brackets take the direction of the text they wrap, or of the
+    // strong text before them when the wrapped text points the other way. This
+    // is what keeps "(السعودية)" next to "العربية" in one RTL run, with the
+    // mirrors on the outside, and why the closing bracket is not left LTR.
+    let base_class = if base_right_to_left {
+        BidiClass::R
+    } else {
+        BidiClass::L
+    };
+    for (open, close) in bracket_pairs(chars) {
+        let mut matching = false;
+        let mut opposite = false;
+        for class in &classes[open + 1..close] {
+            match class {
+                BidiClass::L | BidiClass::R if *class == base_class => matching = true,
+                BidiClass::L | BidiClass::R => opposite = true,
+                _ => {}
+            }
+        }
+        let direction = if matching {
+            Some(base_class)
+        } else if opposite {
+            let previous = (0..open).rev().find_map(|at| match classes[at] {
+                BidiClass::L => Some(BidiClass::L),
+                BidiClass::R => Some(BidiClass::R),
+                _ => None,
+            });
+            Some(if previous == Some(if base_right_to_left {
+                BidiClass::L
+            } else {
+                BidiClass::R
+            }) {
+                previous.unwrap_or(base_class)
+            } else {
+                base_class
+            })
+        } else {
+            None
+        };
+        if let Some(direction) = direction {
+            classes[open] = direction;
+            classes[close] = direction;
+        }
+    }
+
+    // N1/N2, then numbers get their own left-to-right run (level 2).
+    let mut resolved: Vec<Option<bool>> = classes
+        .iter()
+        .map(|&class| match class {
+            BidiClass::L => Some(false),
+            BidiClass::R => Some(true),
+            BidiClass::En | BidiClass::An => Some(false),
+            _ => None,
+        })
+        .collect();
+    let mut index = 0;
+    while index < count {
+        if resolved[index].is_some() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < count && resolved[index].is_none() {
+            index += 1;
+        }
+        let previous = (0..start).rev().find_map(|at| strong_direction(&classes, at));
+        let next = (index..count).find_map(|at| strong_direction(&classes, at));
+        let direction = if previous == next {
+            previous.unwrap_or(base_right_to_left)
+        } else {
+            base_right_to_left
+        };
+        for slot in &mut resolved[start..index] {
+            *slot = Some(direction);
+        }
+    }
+    let resolved = resolved.into_iter().map(|dir| dir.unwrap_or(false)).collect();
+    (resolved, base_right_to_left)
+}
+
+/// N1's "strong" direction for a neighbour: numbers act as right-to-left.
+fn strong_direction(classes: &[BidiClass], index: usize) -> Option<bool> {
+    match classes[index] {
+        BidiClass::L => Some(false),
+        BidiClass::R | BidiClass::En | BidiClass::An => Some(true),
+        _ => None,
+    }
+}
+
+fn bidi_class(ch: char) -> BidiClass {
+    let cp = ch as u32;
+    if is_combining_mark(ch) {
+        return BidiClass::Nsm;
+    }
+    if ch.is_ascii_digit() {
+        return BidiClass::En;
+    }
+    if matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9 | 0x066B | 0x066C) {
+        return BidiClass::An;
+    }
+    if is_right_to_left(ch) {
+        // Arabic, Syriac and Thaana letters have the AL class; the other
+        // right-to-left scripts (Hebrew, NKo, Samaritan, Mandaic) use R.
+        if matches!(cp, 0x0600..=0x07BF | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+            && ch.is_alphabetic()
+        {
+            return BidiClass::Al;
+        }
+        if ch.is_alphabetic() {
+            return BidiClass::R;
+        }
+    }
+    // Latin, Greek, Cyrillic, CJK, Hangul and every other left-to-right
+    // script: the first strong character of a string is what sets its base
+    // direction.
+    if ch.is_alphabetic() {
+        return BidiClass::L;
+    }
+    match ch {
+        '%' | '\u{066A}' | '\u{2030}' | '\u{2031}' | '$' | '\u{00A2}' | '\u{00A3}' | '\u{00A4}'
+        | '\u{00A5}' | '\u{20AC}' | '\u{20B9}' | '\u{20BD}' | '\u{20BA}' | '\u{20B4}' | '\u{20AA}'
+        | '\u{20A9}' | '\u{20AB}' | '\u{20B1}' | '\u{20B2}' | '\u{20B5}' | '\u{20B8}' | '\u{20A1}'
+        | '\u{20AD}' | '\u{20AE}' | '\u{20A6}' | '\u{20A8}' | '\u{20BE}' | '\u{09F3}' | '\u{0E3F}'
+        | '\u{17DB}' | '\u{20B0}' | '\u{20AF}' | '\u{20A3}' | '\u{20A4}' | '\u{20A7}' | '\u{20BC}'
+        | '\u{00B0}' => BidiClass::Et,
+        '+' | '-' | '\u{2212}' => BidiClass::Es,
+        ',' | '.' | ':' | '/' | '\u{060C}' => BidiClass::Cs,
+        _ if ch.is_whitespace() => BidiClass::Ws,
+        _ => BidiClass::On,
+    }
+}
+
+/// Combining marks that must stay with the character before them. The Arabic
+/// ranges mirror `arabic::TRANSPARENT`; the rest are the general diacritic
+/// blocks 26.3's unifont can draw.
+fn is_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x0591..=0x05BD
+            | 0x05BF..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06ED
+            | 0x08CA..=0x08FF
+            | 0xFB1E
+    )
+}
+
+/// Canonical bracket pairs (UAX #9's `Bidi_Paired_Bracket`), enough for menu
+/// strings. Returns the matching indices for properly nested pairs.
+fn bracket_pairs(chars: &[char]) -> Vec<(usize, usize)> {
+    let pair = |ch: char| -> Option<(char, bool)> {
+        Some(match ch {
+            '(' => (')', true),
+            ')' => ('(', false),
+            '[' => (']', true),
+            ']' => ('[', false),
+            '{' => ('}', true),
+            '}' => ('{', false),
+            '<' => ('>', true),
+            '>' => ('<', false),
+            '\u{00AB}' => ('\u{00BB}', true),
+            '\u{00BB}' => ('\u{00AB}', false),
+            '\u{2039}' => ('\u{203A}', true),
+            '\u{203A}' => ('\u{2039}', false),
+            '\u{FF08}' => ('\u{FF09}', true),
+            '\u{FF09}' => ('\u{FF08}', false),
+            '\u{FF3B}' => ('\u{FF3D}', true),
+            '\u{FF3D}' => ('\u{FF3B}', false),
+            '\u{FF5B}' => ('\u{FF5D}', true),
+            '\u{FF5D}' => ('\u{FF5B}', false),
+            '\u{FE59}' => ('\u{FE5A}', true),
+            '\u{FE5A}' => ('\u{FE59}', false),
+            _ => return None,
+        })
+    };
+    let mut stack: Vec<(usize, char)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        let Some((partner, opening)) = pair(ch) else {
+            continue;
+        };
+        if opening {
+            stack.push((index, partner));
+        } else if let Some(&(open, expected)) = stack.last() {
+            if expected == ch {
+                stack.pop();
+                pairs.push((open, index));
+            }
+        }
+    }
+    pairs
+}
+
+/// UAX #9's mirrored characters for right-to-left runs.
+fn mirror(ch: char) -> char {
+    match ch {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        '\u{00AB}' => '\u{00BB}',
+        '\u{00BB}' => '\u{00AB}',
+        '\u{2039}' => '\u{203A}',
+        '\u{203A}' => '\u{2039}',
+        '\u{201C}' => '\u{201D}',
+        '\u{201D}' => '\u{201C}',
+        '\u{2018}' => '\u{2019}',
+        '\u{2019}' => '\u{2018}',
+        '\u{FF08}' => '\u{FF09}',
+        '\u{FF09}' => '\u{FF08}',
+        '\u{FF3B}' => '\u{FF3D}',
+        '\u{FF3D}' => '\u{FF3B}',
+        '\u{FF5B}' => '\u{FF5D}',
+        '\u{FF5D}' => '\u{FF5B}',
+        '\u{FE59}' => '\u{FE5A}',
+        '\u{FE5A}' => '\u{FE59}',
+        _ => ch,
+    }
+}
+
+/// Hebrew, Arabic, Syriac, Thaana, NKo and the Arabic presentation forms.
+fn is_right_to_left(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+    )
+}
+
 /// Vanilla shadow colour: each channel darkened to a quarter.
 pub fn shadow_color(color: u32) -> u32 {
     let alpha = color & 0xFF00_0000;
@@ -700,6 +1169,50 @@ mod tests {
         assert_eq!(glyph.width, 16);
         assert_eq!(glyph.advance(), 9);
         assert_eq!(glyph.rows[0], 0x8000);
+    }
+
+    /// ICU bidi in vanilla turns logical order into visual order per string:
+    /// right-to-left names read right to left even in an English list, while
+    /// Latin text is untouched. These are ICU 78.3's own outputs, including
+    /// the Arabic shaping pass and the mirrored brackets.
+    #[test]
+    fn right_to_left_text_is_drawn_in_visual_order() {
+        assert_eq!(visual_order("English (US)"), "English (US)");
+        assert_eq!(
+            visual_order("العربية (السعودية)"),
+            "(\u{FE94}\u{FEF3}\u{FEA9}\u{FEEE}\u{FECC}\u{FEB4}\u{FEDF}\u{FE8D}) \u{FE94}\u{FEF4}\u{FE91}\u{FEAE}\u{FECC}\u{FEDF}\u{FE8D}"
+        );
+        assert_eq!(
+            visual_order("עברית (ישראל)"),
+            "(\u{05DC}\u{05D0}\u{05E8}\u{05E9}\u{05D9}) \u{05EA}\u{05D9}\u{05E8}\u{05D1}\u{05E2}"
+        );
+        // Numbers keep their left-to-right order inside the reordered text.
+        assert_eq!(visual_order("100%"), "100%");
+        assert_eq!(
+            visual_order("سرعة 120%"),
+            "%120 \u{FE94}\u{FECB}\u{FEAE}\u{FEB3}"
+        );
+        // Persian and Urdu have letters with no Forms-B glyph; they stay in
+        // their base form but are still ordered and mirrored like the rest.
+        assert_eq!(
+            visual_order("فارسی (ایران)"),
+            "(\u{FEE5}\u{FE8D}\u{FEAE}\u{06CC}\u{FE8D}) \u{06CC}\u{FEB3}\u{FEAD}\u{FE8E}\u{FED3}"
+        );
+        assert_eq!(
+            visual_order("اردو (پاکستان)"),
+            "(\u{FEE5}\u{FE8E}\u{FE98}\u{FEB4}\u{06A9}\u{FE8E}\u{067E}) \u{FEED}\u{FEA9}\u{FEAD}\u{FE8D}"
+        );
+        // A number followed by Arabic text keeps the percent with the number.
+        assert_eq!(
+            visual_order("100% دقيقة"),
+            "\u{FE94}\u{FED8}\u{FEF4}\u{FED7}\u{FEA9} 100%"
+        );
+        // The same rules in a mixed sentence: Latin stays where it was, the
+        // Arabic runs reverse, and the brackets between two RTL runs mirror.
+        assert_eq!(
+            visual_order("Language: العربية (السعودية) ok"),
+            "Language: (\u{FE94}\u{FEF3}\u{FEA9}\u{FEEE}\u{FECC}\u{FEB4}\u{FEDF}\u{FE8D}) \u{FE94}\u{FEF4}\u{FE91}\u{FEAE}\u{FECC}\u{FEDF}\u{FE8D} ok"
+        );
     }
 
     /// The bitmap sheets stop at Latin/Greek/Cyrillic; the unifont map extends

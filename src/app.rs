@@ -479,6 +479,21 @@ impl App {
                 CursorIcon::Default
             };
         };
+        // `AbstractScrollArea.extractScrollbar`: the resize cursor wins while
+        // the thumb is held, even once the pointer leaves the 6 px track.
+        if screen == ScreenId::Language {
+            if self.language.scrolling && self.mouse_down {
+                return CursorIcon::NsResize;
+            }
+            if menu::language_scrollbar_at(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.language,
+                mouse,
+            ) {
+                return CursorIcon::Pointer;
+            }
+        }
         match self.screen_widgets(ui, screen).hit(mouse) {
             Some(Hit::Slider(..)) => CursorIcon::EwResize,
             Some(Hit::Click(id))
@@ -717,7 +732,7 @@ impl App {
                 self.assets.as_ref().expect(ASSETS_LOADED),
                 ui,
                 mouse,
-                &self.language,
+                &mut self.language,
                 &mut self.menu_focus,
             ),
             ScreenId::ResourcePack => packscreen::click_packs(
@@ -1510,7 +1525,7 @@ impl App {
                 self.assets.as_ref().expect(ASSETS_LOADED),
                 ui,
                 mouse,
-                &self.language,
+                &mut self.language,
                 &mut self.menu_focus,
             ),
             Some(ScreenId::ResourcePack) => packscreen::click_packs(
@@ -1601,11 +1616,22 @@ impl App {
         let Some(screen) = self.screens.last().copied() else {
             return;
         };
+        let ui = self.ui();
+        let mouse = self.mouse_gui(ui);
+        // A held language scrollbar is the only list drag in the app; it must
+        // run before the slider capture check, which is a different gesture.
+        if screen == ScreenId::Language && self.language.scrolling {
+            menu::drag_language(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &mut self.language,
+                mouse.1 as f64,
+            );
+            return;
+        }
         let Some(id) = self.drag_slider else {
             return;
         };
-        let ui = self.ui();
-        let mouse = self.mouse_gui(ui);
         let settings = match screen {
             ScreenId::Video => &self.video.pending,
             _ => &self.settings,
@@ -2008,7 +2034,7 @@ impl App {
         // A changed query refilters the list, which vanilla resets to the top.
         if changed {
             match self.screens.last().copied() {
-                Some(ScreenId::Language) => self.language.scroll = 0,
+                Some(ScreenId::Language) => self.language.scroll = 0.0,
                 Some(ScreenId::ResourcePack) => {
                     self.pack_screen.available_scroll = 0;
                     self.pack_screen.selected_scroll = 0;
@@ -2593,6 +2619,7 @@ impl ApplicationHandler for App {
                     self.click(event_loop);
                 } else if !self.mouse_down && was_down {
                     self.drag_slider = None;
+                    self.language.scrolling = false;
                     match self.screens.last().copied() {
                         Some(ScreenId::Options)
                         | Some(ScreenId::Accessibility)

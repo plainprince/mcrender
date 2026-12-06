@@ -34,6 +34,9 @@ pub enum Command {
         pitch: f32,
         /// A menu track: only one plays at a time.
         music: bool,
+        /// Seconds into the track to start at; 0 for the beginning. Used to
+        /// resume a song the music volume faded out.
+        start: f32,
     },
     StopMusic,
     /// Reopen the output with another device. An empty name is the system
@@ -64,8 +67,20 @@ struct Voice {
 const AHEAD_FRAMES: usize = 4096;
 
 impl Voice {
-    fn new(bytes: Arc<[u8]>, category: usize, gain: f32, pitch: f32, music: bool) -> Option<Self> {
-        let stream = Stream::open(Arc::clone(&bytes)).ok()?;
+    fn new(
+        bytes: Arc<[u8]>,
+        category: usize,
+        gain: f32,
+        pitch: f32,
+        music: bool,
+        start: f32,
+    ) -> Option<Self> {
+        let mut stream = Stream::open(Arc::clone(&bytes)).ok()?;
+        if start > 0.0 {
+            if let Err(err) = stream.seek(start as f64) {
+                eprintln!("[sound] could not resume at {start:.1}s: {err}");
+            }
+        }
         let step = stream.sample_rate as f64 / SAMPLE_RATE as f64 * pitch.max(0.01) as f64;
         let mut voice = Self {
             stream: Some(stream),
@@ -113,10 +128,11 @@ impl Voice {
         }
     }
 
-    /// Mix one block. Every voice is advanced even when it is muted, so
-    /// unmuting resumes mid-track like vanilla's running sound.
-    fn mix(&mut self, out: &mut [f32], volumes: &[AtomicU32; Category::COUNT]) {
-        let gain = self.gain(volumes);
+    /// Mix one block. Every voice is advanced even when it is muted, so a
+    /// category mute resumes mid-track. `fade` is the music manager's own gain,
+    /// applied on top of the Music category volume.
+    fn mix(&mut self, out: &mut [f32], volumes: &[AtomicU32; Category::COUNT], fade: f32) {
+        let gain = self.gain(volumes) * if self.music { fade } else { 1.0 };
         let frames = out.len() / 2;
         for frame in 0..frames {
             let base = self.pos.floor();
@@ -161,6 +177,7 @@ pub fn run(
     mut output: Box<dyn Output>,
     backend: super::Backend,
     volumes: Arc<[AtomicU32; Category::COUNT]>,
+    music_fade: Arc<AtomicU32>,
     commands: Receiver<Command>,
     events: Sender<Event>,
 ) {
@@ -177,11 +194,12 @@ pub fn run(
                     gain,
                     pitch,
                     music,
+                    start,
                 } => {
                     if music {
                         voices.retain(|voice| !voice.music);
                     }
-                    match Voice::new(bytes, category, gain, pitch, music) {
+                    match Voice::new(bytes, category, gain, pitch, music, start) {
                         Some(voice) => voices.push(voice),
                         None => eprintln!("[sound] a sound could not be decoded"),
                     }
@@ -205,8 +223,9 @@ pub fn run(
         }
 
         block.fill(0.0);
+        let fade = f32::from_bits(music_fade.load(Ordering::Relaxed));
         for voice in &mut voices {
-            voice.mix(&mut block, &volumes);
+            voice.mix(&mut block, &volumes, fade);
         }
         let finished_music = voices
             .iter()
@@ -279,6 +298,7 @@ mod tests {
                 Box::new(Capture { blocks }),
                 crate::audio::Backend::Null,
                 Arc::clone(&volumes),
+                Arc::new(AtomicU32::new(1.0f32.to_bits())),
                 command_rx,
                 events,
             )
@@ -290,6 +310,7 @@ mod tests {
                 gain: 0.25,
                 pitch: 1.0,
                 music: false,
+                start: 0.0,
             })
             .expect("mixer accepts the click");
         let mut peak = 0.0f32;
@@ -342,7 +363,7 @@ mod tests {
             done: false,
         };
         let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
-        voice.mix(&mut block, &volumes);
+        voice.mix(&mut block, &volumes, 1.0);
         let peak = block.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         // The voice gain (0.5) times the category gain (1.0) times 0.5.
         assert!((peak - 0.25).abs() < 1e-3, "peak {peak}");
@@ -378,6 +399,7 @@ mod tests {
                 Box::new(Capture { blocks }),
                 crate::audio::Backend::Null,
                 Arc::clone(&volumes),
+                Arc::new(AtomicU32::new(1.0f32.to_bits())),
                 command_rx,
                 events,
             )
@@ -389,6 +411,7 @@ mod tests {
                 gain: entry.volume,
                 pitch: 1.0,
                 music: true,
+                start: 0.0,
             })
             .expect("mixer accepts the track");
         // A menu track may open with a few seconds of quiet intro.
@@ -433,14 +456,14 @@ mod tests {
         let bytes = assets.sound_bytes(&entry.name).expect("track bytes");
         let volumes: [AtomicU32; Category::COUNT] =
             std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits()));
-        let mut voice = Voice::new(bytes, Category::Music.index(), 1.0, 1.0, true)
+        let mut voice = Voice::new(bytes, Category::Music.index(), 1.0, 1.0, true, 0.0)
             .expect("the track decodes");
         let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
         // 48 kHz / 512 frames = 93.75 blocks per second.
         let blocks = (SAMPLE_RATE as usize / BLOCK_FRAMES) * 10;
         for index in 0..blocks {
             block.fill(0.0);
-            voice.mix(&mut block, &volumes);
+            voice.mix(&mut block, &volumes, 1.0);
             assert!(!voice.done, "the track ended after {index} blocks");
         }
         // 10 s in, the 195 s track is still streaming from its decoder.
@@ -464,8 +487,69 @@ mod tests {
             done: false,
         };
         let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
-        voice.mix(&mut block, &volumes);
+        voice.mix(&mut block, &volumes, 1.0);
         assert!(block.iter().all(|sample| *sample == 0.0));
+    }
+
+    /// A muted track keeps advancing, so the volume going back up picks the
+    /// song up where it was rather than replaying it from the start.
+    #[test]
+    fn muting_a_track_keeps_its_place() {
+        let mut volumes = volumes();
+        volumes[Category::Music.index()].store(0.0f32.to_bits(), Ordering::Relaxed);
+        let mut voice = Voice {
+            stream: None,
+            buffer: vec![0.5; BLOCK_FRAMES * 8],
+            pos: 0.0,
+            step: 1.0,
+            gain: 1.0,
+            category: Category::Music.index(),
+            music: true,
+            eof: true,
+            done: false,
+        };
+        let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+        for _ in 0..3 {
+            block.fill(0.0);
+            voice.mix(&mut block, &volumes, 1.0);
+            assert!(block.iter().all(|sample| *sample == 0.0));
+        }
+        let muted_pos = voice.pos;
+        assert!(!voice.done);
+        volumes[Category::Music.index()].store(1.0f32.to_bits(), Ordering::Relaxed);
+        block.fill(0.0);
+        voice.mix(&mut block, &volumes, 1.0);
+        assert!((block[0] - 0.5).abs() < 1e-6, "the track was not audible again");
+        assert!(voice.pos > muted_pos, "the muted track did not advance");
+    }
+
+    /// `MusicManager`'s fade is a music-only gain: UI sounds ignore it.
+    #[test]
+    fn the_music_fade_scales_only_music() {
+        let volumes = volumes();
+        let voice = |music: bool| Voice {
+            stream: None,
+            buffer: vec![1.0; 4096],
+            pos: 0.0,
+            step: 1.0,
+            gain: 1.0,
+            category: if music {
+                Category::Music.index()
+            } else {
+                Category::Ui.index()
+            },
+            music,
+            eof: true,
+            done: false,
+        };
+        let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
+        let mut music = voice(true);
+        music.mix(&mut block, &volumes, 0.0);
+        assert!(block.iter().all(|sample| *sample == 0.0));
+        let mut ui = voice(false);
+        block.fill(0.0);
+        ui.mix(&mut block, &volumes, 0.0);
+        assert!(block.iter().any(|sample| *sample > 0.0));
     }
 
     /// `getFinalSoundSourceVolume` multiplies other categories by Master but

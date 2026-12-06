@@ -433,7 +433,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             minecraft.join("pack.mcmeta"),
-            r#"{"language":{"en_us":{"name":"English","region":"US","bidirectional":false},"xx_yy":{"name":"Testish","region":"Testland"}}}"#,
+            r#"{"language":{"en_us":{"name":"English","region":"US"},"xx_yy":{"name":"Testish","region":"Testland"}}}"#,
         )
         .unwrap();
 

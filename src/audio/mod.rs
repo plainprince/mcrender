@@ -428,6 +428,20 @@ pub struct Engine {
     music_playing: bool,
     /// When the next menu track may start.
     next_music: Option<Instant>,
+    /// `MusicManager.currentGain`, published for the mixer on top of the Music
+    /// category volume.
+    music_fade: Arc<AtomicU32>,
+    fade_gain: f32,
+    /// Fractional 20 Hz fade ticks, so the fade looks the same at any frame
+    /// rate.
+    fade_ticks: f32,
+    /// The playing track and when it started, so a fade-out can remember the
+    /// second to resume from.
+    track: Option<(String, Instant)>,
+    /// A track the music volume faded out, with the second it reached.
+    resume: Option<(String, f32)>,
+    /// When the fade was last advanced.
+    last_update: Instant,
 }
 
 impl Engine {
@@ -438,9 +452,11 @@ impl Engine {
         let output = output::open_named(backend, device);
         let name = output.name().to_owned();
         let shared = Arc::clone(&volumes);
+        let music_fade = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mixer_fade = Arc::clone(&music_fade);
         let worker = std::thread::Builder::new()
             .name("audio mixer".to_owned())
-            .spawn(move || mixer::run(output, backend, shared, command_rx, event_tx))
+            .spawn(move || mixer::run(output, backend, shared, mixer_fade, command_rx, event_tx))
             .ok();
         Self {
             volumes,
@@ -452,6 +468,12 @@ impl Engine {
             worker,
             music_playing: false,
             next_music: None,
+            music_fade,
+            fade_gain: 1.0,
+            fade_ticks: 0.0,
+            track: None,
+            resume: None,
+            last_update: Instant::now(),
         }
     }
 
@@ -481,14 +503,12 @@ impl Engine {
         });
     }
 
-    /// Store a category volume. Vanilla stops menu music when the master or
-    /// music volume reaches 0 (`Options` reloads the sound manager).
+    /// Store a category volume. The mixer applies it as a gain on every block;
+    /// the Music volume also drives `MusicManager`'s fade, which stops the
+    /// track once it is silent (see [`Engine::update`]).
     pub fn set_volume(&mut self, category: Category, value: f32) {
         let value = value.clamp(0.0, 1.0);
         self.volumes[category.index()].store(value.to_bits(), Ordering::Relaxed);
-        if value <= 0.0 && matches!(category, Category::Master | Category::Music) {
-            self.stop_music();
-        }
     }
 
     /// Play a `sounds.json` event at `volume`, in `category`. Vanilla's
@@ -518,6 +538,36 @@ impl Engine {
                 gain: volume * entry.volume,
                 pitch: pitch * entry.pitch,
                 music: false,
+                start: 0.0,
+            })
+            .is_ok()
+    }
+
+    /// Play `name` from `start` seconds in. The Music category and the
+    /// track's own `sounds.json` volume supply the level; the fade is applied
+    /// by the mixer on top.
+    fn play_track(&mut self, assets: &Assets, name: &str, start: f32) -> bool {
+        let Some(bytes) = assets.sound_bytes(name) else {
+            return false;
+        };
+        let gain = assets
+            .sounds
+            .entries("music.menu")
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.volume)
+            .unwrap_or(1.0);
+        // Vanilla announces the track with a toast; the renderer has no
+        // toasts, so the name goes to the log instead.
+        println!("[sound] now playing {name}");
+        self.commands
+            .send(Command::Play {
+                bytes,
+                category: Category::Music.index(),
+                gain,
+                pitch: 1.0,
+                music: true,
+                start,
             })
             .is_ok()
     }
@@ -525,7 +575,7 @@ impl Engine {
     /// Start a random menu track. Picks among the `music.menu` entries whose
     /// file is actually installed, so a missing game track cannot leave the
     /// menu silent.
-    fn start_music(&mut self, assets: &Assets) -> bool {
+    fn start_random_music(&mut self, assets: &Assets) -> Option<String> {
         let entries = assets.sounds.entries("music.menu");
         let playable: Vec<&SoundEntry> = entries
             .iter()
@@ -533,7 +583,7 @@ impl Engine {
             .collect();
         let total: i32 = playable.iter().map(|entry| entry.weight.max(0)).sum();
         if total <= 0 {
-            return false;
+            return None;
         }
         let mut roll = random(total as u32) as i32;
         let mut picked = playable[0];
@@ -544,43 +594,73 @@ impl Engine {
                 break;
             }
         }
-        let Some(bytes) = assets.sound_bytes(&picked.name) else {
-            return false;
-        };
-        // Vanilla announces the track with a toast; the renderer has no toasts,
-        // so the name goes to the log instead.
-        println!("[sound] now playing {}", picked.name);
-        self.commands
-            .send(Command::Play {
-                bytes,
-                category: Category::Music.index(),
-                gain: picked.volume,
-                pitch: 1.0,
-                music: true,
-            })
-            .is_ok()
+        let name = picked.name.clone();
+        self.play_track(assets, &name, 0.0).then_some(name)
+    }
+
+    /// `MusicManager.fadePlaying`, once per 20 Hz tick: ramp toward `target`
+    /// (1 while the category is audible, 0 while muted) and publish the gain
+    /// for the mixer. Fading out takes about 15 s to reach `1e-4`, which is
+    /// when vanilla stops the track.
+    fn fade_music(&mut self, target: f32, dt: Duration) {
+        if !self.music_playing {
+            return;
+        }
+        self.fade_ticks += dt.as_secs_f32() * 20.0;
+        while self.fade_ticks >= 1.0 {
+            self.fade_ticks -= 1.0;
+            if target > self.fade_gain {
+                self.fade_gain =
+                    (self.fade_gain + self.fade_gain.clamp(0.0005, 0.005)).min(target);
+            } else if target < self.fade_gain {
+                self.fade_gain = 0.03 * target + 0.97 * self.fade_gain;
+            }
+            self.fade_gain = self.fade_gain.clamp(0.0, 1.0);
+        }
+        self.music_fade
+            .store(self.fade_gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// `MusicManager.stopPlaying` after the fade: drop the voice, its decoder
+    /// and its read-ahead buffer, and remember the track and the second it
+    /// reached. The volume coming back resumes that song there instead of
+    /// buffering it while muted.
+    fn release_track(&mut self) {
+        if let Some((name, started)) = self.track.take() {
+            self.resume = Some((name, started.elapsed().as_secs_f32()));
+        }
+        if self.music_playing {
+            let _ = self.commands.send(Command::StopMusic);
+        }
+        self.music_playing = false;
+        self.next_music = None;
     }
 
     /// Stop the playing menu track, if any.
     pub fn stop_music(&mut self) {
-        if self.music_playing {
-            let _ = self.commands.send(Command::StopMusic);
-            self.music_playing = false;
-        }
-        self.next_music = None;
+        self.release_track();
+        self.resume = None;
+        self.fade_gain = 1.0;
+        self.fade_ticks = 0.0;
+        self.music_fade.store(1.0f32.to_bits(), Ordering::Relaxed);
     }
 
-    /// Called once per frame: chain the next menu track and follow the mixer's
-    /// finish events. `menu` is true while the menus are up, which is where
-    /// vanilla plays `music.menu`.
+    /// Called once per frame: fade the music with the volume, chain the next
+    /// menu track and follow the mixer's finish events. `menu` is true while
+    /// the menus are up, which is where vanilla plays `music.menu`.
     pub fn update(&mut self, assets: &Assets, menu: bool) {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_update);
+        self.last_update = now;
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::MusicFinished => {
                     self.music_playing = false;
+                    self.track = None;
+                    self.resume = None;
                     // Vanilla waits 20 s before the next menu track; a short
                     // gap keeps the menu from sounding broken.
-                    self.next_music = Some(Instant::now() + Duration::from_secs(1));
+                    self.next_music = Some(now + Duration::from_secs(1));
                 }
                 Event::DeviceLost(name) => eprintln!("[sound] {name} was lost; going silent"),
                 Event::DeviceChanged(name) => {
@@ -588,7 +668,9 @@ impl Engine {
                     // Vanilla reloads the sound manager on a device change,
                     // so nothing keeps playing on the old device.
                     self.music_playing = false;
-                    self.next_music = Some(Instant::now() + Duration::from_secs(1));
+                    self.track = None;
+                    self.resume = None;
+                    self.next_music = Some(now + Duration::from_secs(1));
                 }
             }
         }
@@ -596,19 +678,29 @@ impl Engine {
             self.stop_music();
             return;
         }
-        if self.music_playing {
+        let audible = volume(&self.volumes, Category::Music) > 0.0
+            && volume(&self.volumes, Category::Master) > 0.0;
+        self.fade_music(if audible { 1.0 } else { 0.0 }, dt);
+        if self.music_playing && !audible && self.fade_gain <= 1e-4 {
+            self.release_track();
+        }
+        if !audible || self.music_playing {
             return;
         }
-        let muted = volume(&self.volumes, Category::Music) <= 0.0
-            || volume(&self.volumes, Category::Master) <= 0.0;
-        if muted {
+        // A track the volume faded out resumes at the stored second, not at
+        // the next random song.
+        if let Some((name, start)) = self.resume.take() {
+            if self.play_track(assets, &name, start) {
+                self.music_playing = true;
+                self.track = Some((name, now));
+            }
             return;
         }
-        let now = Instant::now();
         match self.next_music {
             Some(at) if now >= at => {
-                if self.start_music(assets) {
+                if let Some(name) = self.start_random_music(assets) {
                     self.music_playing = true;
+                    self.track = Some((name, now));
                     self.next_music = None;
                 } else {
                     self.next_music = Some(now + Duration::from_secs(5));
@@ -742,6 +834,44 @@ mod tests {
             engine.update(&assets, true);
             engine.update(&assets, false);
         }
+    }
+
+    /// `MusicManager.fadePlaying`: muting fades the music down, and only once
+    /// it is inaudible does the track stop. The released track keeps its name
+    /// and second, so the volume coming back resumes the same song there
+    /// instead of playing the next one.
+    #[test]
+    fn muting_fades_then_releases_the_track() {
+        use crate::audio::{Backend, Engine};
+        use std::time::{Duration, Instant};
+
+        let mut engine = Engine::new(Backend::Null, "");
+        engine.music_playing = true;
+        engine.fade_gain = 1.0;
+        engine.track = Some((
+            "music/menu/menu1".to_owned(),
+            Instant::now() - Duration::from_secs(40),
+        ));
+        // One second of fading is still audible at vanilla's 0.97 per tick.
+        engine.fade_music(0.0, Duration::from_secs(1));
+        assert!(
+            engine.fade_gain > 0.4 && engine.fade_gain < 0.6,
+            "{}",
+            engine.fade_gain
+        );
+        // Fifteen more seconds reach the stop threshold and release the voice
+        // and its decoder.
+        engine.fade_music(0.0, Duration::from_secs(15));
+        assert!(engine.fade_gain <= 1e-4, "{}", engine.fade_gain);
+        engine.release_track();
+        assert!(!engine.music_playing);
+        let (name, at) = engine.resume.clone().expect("the track is kept");
+        assert_eq!(name, "music/menu/menu1");
+        assert!((at - 40.0).abs() < 2.0, "resume point {at}");
+        // Coming back up fades in from silence, like `fadePlaying`.
+        engine.music_playing = true;
+        engine.fade_music(1.0, Duration::from_millis(50));
+        assert!(engine.fade_gain > 0.0);
     }
 
     #[test]

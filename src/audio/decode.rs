@@ -23,6 +23,16 @@ impl Stream {
         Ok(Self { reader, sample_rate })
     }
 
+    /// Seek to `seconds` into the track, for resuming a menu song after the
+    /// music volume faded it out. lewton seeks on granule positions, so the
+    /// decoder state and the whole file are not kept just to hold a position.
+    pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        let absgp = (seconds.max(0.0) * self.sample_rate as f64) as u64;
+        self.reader
+            .seek_absgp_pg(absgp)
+            .map_err(|err| format!("{err}"))
+    }
+
     /// The next packet as interleaved stereo f32 frames, or `None` at the end
     /// of the file. Mono sounds are duplicated to both channels; a layout with
     /// more than two channels keeps the front pair, as vanilla's stereo mix
@@ -94,5 +104,30 @@ mod tests {
         assert!(frames > 0, "the click has no samples");
         // A silent decode would make every later mix test meaningless.
         assert!(peak > 0.01, "the click decoded to silence");
+    }
+
+    /// Resuming a menu track must land at the requested granule without
+    /// decoding everything before it into memory.
+    #[test]
+    fn seeks_a_stream_to_a_position() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !download::installed(root) {
+            eprintln!("assets are not downloaded yet; skipping");
+            return;
+        }
+        let assets = Assets::load(root).expect("assets");
+        let entry = assets
+            .sounds
+            .entries("music.menu")
+            .iter()
+            .find(|entry| assets.sound_bytes(&entry.name).is_some())
+            .expect("a menu track is downloaded");
+        let bytes = assets.sound_bytes(&entry.name).expect("track bytes");
+        let mut stream = Stream::open(bytes).expect("track decodes");
+        stream.seek(60.0).expect("seeks to one minute");
+        let packet = stream.next_stereo().expect("packet after the seek");
+        assert!(packet.is_some_and(|samples| !samples.is_empty()));
+        // A position past the end is not an error either (lewton clamps it).
+        stream.seek(30.0 * 60.0).expect("seeks past the end");
     }
 }

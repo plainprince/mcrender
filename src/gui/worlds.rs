@@ -812,6 +812,7 @@ pub(crate) fn draw_text_field(
     text: &str,
     hint: Option<&str>,
     hint_color: u32,
+    hint_italic: bool,
     focused: bool,
     cursor: usize,
 ) {
@@ -845,9 +846,20 @@ pub(crate) fn draw_text_field(
         // `EditBox` only draws the hint while the field is not focused.
         if !focused {
             if let Some(hint) = hint {
-                assets
-                    .font
-                    .draw(painter, hint, inner_x, text_y, hint_color, true);
+                if hint_italic {
+                    assets.font.draw_italic(
+                        painter,
+                        hint,
+                        inner_x,
+                        text_y,
+                        hint_color,
+                        true,
+                    );
+                } else {
+                    assets
+                        .font
+                        .draw(painter, hint, inner_x, text_y, hint_color, true);
+                }
             }
         }
     } else {
@@ -889,6 +901,7 @@ fn draw_search(painter: &mut Painter, assets: &Assets, ui: Ui) {
         "",
         None,
         HINT,
+        false,
         false,
         0,
     );
@@ -943,6 +956,7 @@ pub fn render_create_world(
                 &state.name,
                 None,
                 HINT,
+                false,
                 focused == Some(CREATE_NAME_ID),
                 state.name_cursor,
             );
@@ -961,6 +975,7 @@ pub fn render_create_world(
                 &state.seed,
                 Some(&hint),
                 HINT,
+                false,
                 focused == Some(CREATE_SEED_ID),
                 state.seed_cursor,
             );

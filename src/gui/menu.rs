@@ -58,8 +58,9 @@ const LANGUAGE_SEARCH_WIDTH: i32 = 200;
 const LANGUAGE_SEARCH_HEIGHT: i32 = 15;
 /// `WARNING_LABEL`'s `0xFFBABABA` (the component's `withColor(-4539718)`).
 const WARNING_GREY: u32 = 0xFFBA_BABA;
-/// `EditBox.SEARCH_HINT_STYLE`: `ChatFormatting.GRAY` plus italic. The bitmap
-/// font has no italic face, so the hint is only grey.
+/// `EditBox.SEARCH_HINT_STYLE`: `ChatFormatting.GRAY` plus italic. Italic is
+/// drawn by slanting the glyph quads ([`Font::draw_italic`]), not by a second
+/// bitmap face.
 pub(crate) const SEARCH_HINT: u32 = 0xFFAA_AAAA;
 const LANGUAGE_FONT_ID: u32 = 92;
 /// The Language and Resource Packs search boxes are widgets like any other, so
@@ -222,21 +223,35 @@ pub enum Action {
 }
 
 pub struct LanguageState {
-    pub scroll: i32,
+    /// `AbstractScrollArea.scrollAmount`: a double, so dragging the scrollbar
+    /// moves the list a pixel at a time instead of in whole rows.
+    pub scroll: f64,
+    /// `AbstractScrollArea.scrolling`: the scrollbar thumb is being dragged.
+    pub scrolling: bool,
+    /// Pointer position of the previous drag event, so a drag knows its delta.
+    pub drag_y: f64,
     /// Set once the list has been centred on the current language, so a user
     /// who scrolls back to the very top stays there.
     pub recentred: bool,
     /// `gui.language.search`: the box filters the list as it is typed, like
     /// `LanguageSelectScreen`'s responder. The caret always sits at the end.
     pub search: String,
+    /// `AbstractSelectionList.isFocused`: selected and focused are different
+    /// things. Clicking a row focuses the list and its border turns white;
+    /// clicking the search box or a button takes that focus away and the
+    /// border goes grey again.
+    pub list_focused: bool,
 }
 
 impl Default for LanguageState {
     fn default() -> Self {
         Self {
-            scroll: 0,
+            scroll: 0.0,
+            scrolling: false,
+            drag_y: 0.0,
             recentred: false,
             search: String::new(),
+            list_focused: false,
         }
     }
 }
@@ -1899,21 +1914,23 @@ pub fn language_row_rect(ui: Ui) -> Rect {
 
 /// 26.3's `LanguageScreen` opens with the current language scrolled into view
 /// instead of at the top of the list.
-pub fn language_initial_scroll(assets: &Assets, ui: Ui, code: &str) -> i32 {
+pub fn language_initial_scroll(assets: &Assets, ui: Ui, code: &str) -> f64 {
     let Some(index) = assets
         .lang
         .languages
         .iter()
         .position(|language| language.code == code)
     else {
-        return 0;
+        return 0.0;
     };
     // `centerScrollOn` runs in the list's constructor, before
     // `repositionElements` resizes it, so it centres on the `height - 33 - 53`
     // box the constructor was given and that scroll survives the resize.
     let constructed = (ui.height - 33 - LANGUAGE_FOOTER).max(1);
-    let target = index as i32 * LANGUAGE_ROW + LANGUAGE_ROW / 2 - constructed / 2;
-    target.clamp(0, language_max_scroll(assets.lang.languages.len(), ui))
+    // `centerScrollOn`: entry centre minus `height / 2.0`, in double precision.
+    let target = index as f64 * LANGUAGE_ROW as f64 + LANGUAGE_ROW as f64 / 2.0
+        - constructed as f64 / 2.0;
+    target.clamp(0.0, language_max_scroll(assets.lang.languages.len(), ui) as f64)
 }
 
 /// `LanguageSelectScreen`'s 200x15 search box, centred in the 36 px header.
@@ -1945,9 +1962,20 @@ pub fn filtered_language_indices(assets: &Assets, state: &LanguageState) -> Vec<
         .collect()
 }
 
+/// `AbstractSelectionList.contentHeight`: the row heights plus the 2 px pad
+/// above the first row and the same pad below the last one.
 pub fn language_max_scroll(rows: usize, ui: Ui) -> i32 {
-    let content = rows as i32 * LANGUAGE_ROW;
-    (content + LANGUAGE_FIRST_ROW - language_list_rect(ui).h).max(0)
+    let content = rows as i32 * LANGUAGE_ROW + 2 * LANGUAGE_FIRST_ROW;
+    (content - language_list_rect(ui).h).max(0)
+}
+
+/// `AbstractScrollArea.scrollerHeight`: `height * height / contentHeight`
+/// truncated, clamped to 32 px and leaving an 8 px tail.
+pub fn language_scrollbar_height(list_height: i32, rows: usize) -> i32 {
+    let content = (rows as i32 * LANGUAGE_ROW + 2 * LANGUAGE_FIRST_ROW).max(1);
+    let height = (list_height * list_height) as f32 / content as f32;
+    // `Mth.clamp(value, 32, height - 8)` caps first on the shorter list.
+    (height as i32).max(32).min(list_height - 8)
 }
 
 pub fn language_widgets(assets: &Assets, ui: Ui) -> Widgets {
@@ -2015,6 +2043,7 @@ pub fn render_language(
         // the page with the box focused and empty.
         Some(&assets.text("gui.language.search")),
         SEARCH_HINT,
+        true,
         search_focused,
         state.search.chars().count(),
     );
@@ -2022,23 +2051,31 @@ pub fn render_language(
     let rows = language_row_rect(ui);
     let matches = filtered_language_indices(assets, state);
     let wheel_max = language_max_scroll(matches.len(), ui);
-    let scroll = state.scroll.clamp(0, wheel_max);
+    let scroll = state.scroll.clamp(0.0, wheel_max as f64);
+    // Entries sit at whole-pixel offsets (`repositionEntries` truncates the
+    // double scroll amount), which is what makes a thumb drag move smoothly.
+    let scroll_px = scroll as i32;
+    // `extractItem` passes white while the list is focused, `0xFF808080`
+    // otherwise; the search box holds the initial focus.
+    let selection = if state.list_focused {
+        0xFFFF_FFFF
+    } else {
+        0xFF80_8080
+    };
 
     painter.push_clip(list);
-    let first = (scroll / LANGUAGE_ROW).max(0) as usize;
+    let first = (scroll_px / LANGUAGE_ROW).max(0) as usize;
     let visible = list.h / LANGUAGE_ROW + 2;
     for (offset, index) in matches.iter().enumerate().skip(first).take(visible as usize) {
         let Some(language) = assets.lang.languages.get(*index) else {
             continue;
         };
-        let y = list.y + LANGUAGE_FIRST_ROW + offset as i32 * LANGUAGE_ROW - scroll;
+        let y = list.y + LANGUAGE_FIRST_ROW + offset as i32 * LANGUAGE_ROW - scroll_px;
         let row = Rect::new(rows.x, y, rows.w, LANGUAGE_ROW);
         if language.code == settings.language {
             // `extractSelection`: a one-pixel border in the selection colour
-            // (white while the list has focus) around a black interior. The
-            // list itself is never focused here because the search box takes
-            // the initial focus.
-            painter.fill(&assets.white, row, 0xFF80_8080);
+            // around a black interior.
+            painter.fill(&assets.white, row, selection);
             painter.fill(
                 &assets.white,
                 Rect::new(row.x + 1, row.y + 1, row.w - 2, row.h - 2),
@@ -2046,9 +2083,10 @@ pub fn render_language(
             );
         }
         // Vanilla draws `LanguageInfo.toComponent()`: `name (region)` from the
-        // pack metadata. The bitmap sheets and 26.3's unifont cover every
-        // script the list ships; a name with no glyph at all falls back to the
-        // locale code instead of a row of blank cells.
+        // pack metadata; the font's bidi pass turns a right-to-left name into
+        // visual order. The bitmap sheets and 26.3's unifont cover every script
+        // the list ships; a name with no glyph at all falls back to the locale
+        // code instead of a row of blank cells.
         let display = language.display();
         let label = if assets.font.covers(&display) {
             display
@@ -2068,29 +2106,50 @@ pub fn render_language(
     }
     painter.pop_clip();
 
-    // Scrollbar: `scrollBarX()` is `getRowRight() + scrollbarWidth + 2`, and
-    // the track spans the list's height.
+    // Scrollbar: `scrollBarX()` is `getRowRight() + scrollbarWidth + 2`, the
+    // 6 x list-height black `widget/scroller_background` goes down first, then
+    // `widget/scroller` at `scrollBarY`. Both are six-pixel nine-slices with a
+    // 1 px border, so the scroller keeps its inset bottom/right edge at any
+    // height. `scrollerHeight` clamps to 32 px and leaves an 8 px tail.
     if wheel_max > 0 {
         let track = Rect::new(rows.x + rows.w + 8, list.y, 6, list.h);
-        painter.fill(&assets.white, track, 0xFF00_0000);
-        let thumb_h = (list.h as f32 * list.h as f32
-            / (matches.len().max(1) as f32 * LANGUAGE_ROW as f32))
-            .clamp(16.0, list.h as f32) as i32;
+        painter.nine_slice(
+            &assets.scroller_background,
+            track,
+            0.0,
+            0.0,
+            6,
+            32,
+            1,
+            1,
+            WHITE,
+        );
+        let thumb_h = language_scrollbar_height(list.h, matches.len());
         let travel = (list.h - thumb_h).max(0);
-        let thumb_y = track.y + (scroll as f32 / wheel_max as f32 * travel as f32) as i32;
-        painter.fill(
-            &assets.white,
+        let thumb_y = track.y + (scroll_px * travel / wheel_max).max(0);
+        painter.nine_slice(
+            &assets.scroller,
             Rect::new(track.x, thumb_y, track.w, thumb_h),
-            0xFF80_8080,
+            0.0,
+            0.0,
+            6,
+            32,
+            1,
+            1,
+            WHITE,
         );
     }
 
     // The 53 px footer holds the wrapping warning and the button row, centred
-    // as a `(9 + 8 + 20)` tall vertical layout.
-    assets.font.draw_centered(
+    // as a `(9 + 8 + 20)` tall vertical layout. The warning is a `StringWidget`
+    // in a `FrameLayout`, which centres with `floor((width - text) / 2)`; the
+    // plain `draw_centered` rounding would put an odd-width warning one pixel
+    // to the right.
+    let warning = assets.text_args("options.languageAccuracyWarning", &[]);
+    assets.font.draw(
         &mut painter,
-        &assets.text_args("options.languageAccuracyWarning", &[]),
-        ui.width / 2,
+        &warning,
+        (ui.width - assets.font.width(&warning)) / 2,
         ui.height - LANGUAGE_FOOTER + 8,
         WARNING_GREY,
         true,
@@ -2115,7 +2174,7 @@ pub fn language_row_at(
     if mouse.1 < top {
         return None;
     }
-    let scroll = state.scroll.max(0);
+    let scroll = state.scroll.max(0.0) as i32;
     let row = (mouse.1 - top + scroll) / LANGUAGE_ROW;
     filtered_language_indices(assets, state)
         .get(row as usize)
@@ -2126,11 +2185,24 @@ pub fn click_language(
     assets: &Assets,
     ui: Ui,
     mouse: (i32, i32),
-    state: &LanguageState,
+    state: &mut LanguageState,
     focus: &mut Option<u32>,
 ) -> Action {
+    // `AbstractScrollArea.updateScrolling`: a press on the 6 px track starts a
+    // thumb drag, and the list takes the focus so its selection border turns
+    // white like it does for a row click.
+    if language_scrollbar_at(assets, ui, state, mouse) {
+        *focus = None;
+        state.list_focused = true;
+        state.scrolling = true;
+        state.drag_y = mouse.1 as f64;
+        return Action::None;
+    }
     if let Some(Hit::Click(id)) = language_widgets(assets, ui).hit(mouse) {
         *focus = Some(id);
+        // A widget took the focus from the list, so the selection border goes
+        // back to grey (`AbstractSelectionList.isFocused`).
+        state.list_focused = false;
         return match id {
             DONE_ID => Action::Pop,
             LANGUAGE_FONT_ID => Action::MissingScreen("options.font"),
@@ -2140,8 +2212,9 @@ pub fn click_language(
     match language_row_at(assets, ui, state, mouse) {
         Some(index) => {
             // Clicking a row moves the highlight off the search box, exactly
-            // like selecting any other control.
+            // like selecting any other control, and focuses the list.
             *focus = None;
+            state.list_focused = true;
             Action::Language(index)
         }
         None => {
@@ -2153,10 +2226,67 @@ pub fn click_language(
     }
 }
 
+/// `AbstractSelectionList` passes its entry height to `defaultSettings`, and
+/// `scrollRate()` is half of that: one wheel notch moves 9 px of an 18 px row.
+pub const LANGUAGE_SCROLL_RATE: i32 = LANGUAGE_ROW / 2;
+
 pub fn scroll_language(assets: &Assets, ui: Ui, state: &mut LanguageState, direction: f32) {
     let max = language_max_scroll(filtered_language_indices(assets, state).len(), ui);
-    let step = LANGUAGE_ROW * 3;
-    state.scroll = (state.scroll - direction.signum() as i32 * step).clamp(0, max);
+    let step = direction as f64 * LANGUAGE_SCROLL_RATE as f64;
+    state.scroll = (state.scroll - step).clamp(0.0, max as f64);
+}
+
+/// The list's 6 px scrollbar track (`scrollBarX()`, `getRowRight() + 6 + 2`),
+/// or `None` while everything fits and vanilla hides it.
+pub fn language_scrollbar_rect(assets: &Assets, ui: Ui, state: &LanguageState) -> Option<Rect> {
+    let rows = language_row_rect(ui);
+    let list = language_list_rect(ui);
+    let max = language_max_scroll(filtered_language_indices(assets, state).len(), ui);
+    (max > 0).then(|| Rect::new(rows.x + rows.w + 8, list.y, 6, list.h))
+}
+
+/// `AbstractScrollArea.isOverScrollbar`: the right edge is inclusive and the
+/// bottom edge is not.
+pub fn language_scrollbar_at(
+    assets: &Assets,
+    ui: Ui,
+    state: &LanguageState,
+    mouse: (i32, i32),
+) -> bool {
+    language_scrollbar_rect(assets, ui, state).is_some_and(|bar| {
+        mouse.0 >= bar.x
+            && mouse.0 <= bar.x + bar.w
+            && mouse.1 >= bar.y
+            && mouse.1 < bar.y + bar.h
+    })
+}
+
+/// `AbstractScrollArea.mouseDragged`: while the thumb is held, a drag above or
+/// below the list jumps to the ends; inside it, the scroll amount follows the
+/// pointer scaled by how much content a pixel of track covers.
+pub fn drag_language(assets: &Assets, ui: Ui, state: &mut LanguageState, mouse_y: f64) {
+    if !state.scrolling {
+        return;
+    }
+    let list = language_list_rect(ui);
+    let rows = filtered_language_indices(assets, state).len();
+    let max = language_max_scroll(rows, ui);
+    if max == 0 {
+        state.scrolling = false;
+        return;
+    }
+    if mouse_y < list.y as f64 {
+        state.scroll = 0.0;
+    } else if mouse_y > (list.y + list.h) as f64 {
+        state.scroll = max as f64;
+    } else {
+        let thumb = language_scrollbar_height(list.h, rows);
+        let travel = (list.h - thumb).max(1) as f64;
+        let scale = (max as f64 / travel).max(1.0);
+        state.scroll = (state.scroll + (mouse_y - state.drag_y) * scale)
+            .clamp(0.0, max as f64);
+    }
+    state.drag_y = mouse_y;
 }
 
 #[cfg(test)]
@@ -2230,7 +2360,7 @@ mod tests {
             width: 821,
             height: 894,
         };
-        let state = LanguageState::default();
+        let mut state = LanguageState::default();
         let done = super::language_widgets(&assets, ui)
             .rect_of(super::DONE_ID)
             .expect("Done");
@@ -2239,13 +2369,13 @@ mod tests {
             &assets,
             ui,
             (done.x + 4, done.y + 4),
-            &state,
+            &mut state,
             &mut focus,
         );
         assert_eq!(focus, Some(super::DONE_ID));
         // A click into the void drops it as well, like vanilla's `setFocused`.
         let mut focus = Some(super::LANGUAGE_SEARCH_ID);
-        let _ = super::click_language(&assets, ui, (2, 2), &state, &mut focus);
+        let _ = super::click_language(&assets, ui, (2, 2), &mut state, &mut focus);
         assert_eq!(focus, None);
     }
 
@@ -3177,30 +3307,92 @@ mod tests {
         );
     }
 
+    /// `AbstractSelectionList.mouseScrolled`: one notch is `scrollRate()`, the
+    /// item height halved. The old code jumped a whole set of rows instead.
+    #[test]
+    fn language_wheel_scrolls_half_a_row() {
+        let assets = assets();
+        let ui = Ui::new(854, 480, 0);
+        let mut state = LanguageState::default();
+        super::scroll_language(&assets, ui, &mut state, -1.0);
+        assert_eq!(state.scroll, super::LANGUAGE_SCROLL_RATE as f64);
+        assert_eq!(super::LANGUAGE_SCROLL_RATE, LANGUAGE_ROW / 2);
+        super::scroll_language(&assets, ui, &mut state, 1.0);
+        assert_eq!(state.scroll, 0.0);
+        // Clamped to `contentHeight - height`, rows plus both 2 px pads.
+        let max = super::language_max_scroll(assets.lang.languages.len(), ui);
+        assert_eq!(max, assets.lang.languages.len() as i32 * LANGUAGE_ROW + 4 - language_list_rect(ui).h);
+        state.scroll = (max - 2) as f64;
+        super::scroll_language(&assets, ui, &mut state, -1.0);
+        assert_eq!(state.scroll, max as f64);
+    }
+
+    /// The scrollbar is a drag target, not just decoration: pressing the track
+    /// starts a drag and moving the pointer changes the scroll by less than a
+    /// row, which is how vanilla scrolls "texture pixel" by texture pixel.
+    #[test]
+    fn language_scrollbar_can_be_dragged() {
+        let assets = assets();
+        let ui = Ui::new(854, 480, 0);
+        let bar = super::language_scrollbar_rect(&assets, ui, &LanguageState::default())
+            .expect("the long language list overflows");
+        let mut state = LanguageState::default();
+        let mut focus = Some(super::LANGUAGE_SEARCH_ID);
+        assert_eq!(
+            click_language(&assets, ui, (bar.x + 2, bar.y + 10), &mut state, &mut focus),
+            Action::None
+        );
+        assert!(state.scrolling);
+        assert!(state.list_focused);
+        super::drag_language(&assets, ui, &mut state, bar.y as f64 + 11.0);
+        assert!(state.scroll > 0.0);
+        assert!(state.scroll < LANGUAGE_ROW as f64 * 2.0);
+        assert_ne!(state.scroll.fract(), 0.0);
+        // Dragging past the bottom jumps to the last row, then clamps there.
+        super::drag_language(&assets, ui, &mut state, (bar.y + bar.h + 50) as f64);
+        let max = super::language_max_scroll(assets.lang.languages.len(), ui);
+        assert_eq!(state.scroll, max as f64);
+    }
+
     #[test]
     fn language_rows_select_locale() {
         let assets = assets();
         let ui = Ui::new(854, 480, 0);
         let list = language_list_rect(ui);
         let rows = super::language_row_rect(ui);
-        let state = LanguageState::default();
+        let mut state = LanguageState::default();
         // The rows start two pixels inside the list box.
         assert_eq!(
             click_language(
                 &assets,
                 ui,
                 (rows.x + 10, list.y + 2 + 10),
-                &state,
+                &mut state,
                 &mut no_focus()
             ),
             Action::Language(0)
         );
+        // Selecting a row focuses the list, which draws its border white;
+        // the search box taking the focus again makes it grey.
+        assert!(state.list_focused);
+        let search = super::language_search_rect(ui);
+        assert_eq!(
+            click_language(
+                &assets,
+                ui,
+                (search.x + search.w / 2, search.y + search.h / 2),
+                &mut state,
+                &mut no_focus()
+            ),
+            Action::None
+        );
+        assert!(!state.list_focused);
         assert_eq!(
             click_language(
                 &assets,
                 ui,
                 (rows.x + 10, list.y + 2 + LANGUAGE_ROW * 2 + 4),
-                &state,
+                &mut state,
                 &mut no_focus()
             ),
             Action::Language(2)
@@ -3208,11 +3400,11 @@ mod tests {
         // Outside the 270 px row column (or above the first row) nothing is
         // selected, which is what the narrower list changed.
         assert_eq!(
-            click_language(&assets, ui, (rows.x - 10, list.y + 10), &state, &mut no_focus()),
+            click_language(&assets, ui, (rows.x - 10, list.y + 10), &mut state, &mut no_focus()),
             Action::None
         );
         assert_eq!(
-            click_language(&assets, ui, (rows.x + 10, list.y), &state, &mut no_focus()),
+            click_language(&assets, ui, (rows.x + 10, list.y), &mut state, &mut no_focus()),
             Action::None
         );
     }

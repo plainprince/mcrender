@@ -353,7 +353,16 @@ disabledBackends:     # comma-separated backends that failed to start
   legacy "United States" string its language file still carries; only `en_us`
   and the selected locale are *parsed*, so the other 143 files are never
   opened at startup. Parsing all of them eagerly cost ~180 MB of the process's
-  resident memory.
+  resident memory. The screen itself follows 26.3's `LanguageSelectScreen`: the
+  search hint is grey italics, the selected row has a white border while the
+  list is focused and a grey one once the search box or a button takes the
+  focus, the accuracy warning is centred the way the footer's `FrameLayout`
+  centres it, and the scrollbar is the 6 px `widget/scroller_background` and
+  `widget/scroller` nine-slices rather than flat squares. The wheel moves
+  `scrollRate()` - half an 18 px entry - per notch instead of jumping rows, and
+  the scroll amount is a double: pressing the track starts `AbstractScrollArea`'s
+  thumb drag, so dragging moves the list texture pixel by texture pixel and
+  the thumb position truncates the same way `scrollBarY` does.
 * Text uses the vanilla font providers with per-glyph advances: the bitmap
   sheets (`ascii.png`, `accented.png`, `nonlatin_european.png`) for
   Latin-1, Greek, Cyrillic and Hebrew, plus 26.3's `unihex` providers over the
@@ -361,8 +370,14 @@ disabledBackends:     # comma-separated backends that failed to start
   unifont glyph is rasterised into a 1-bit texture the first time it is drawn
   and sampled at half size, so CJK, Hangul, Arabic, Thai and Devanagari labels
   render with the same spacing as vanilla instead of falling back to the
-  locale code. Text is not bidi-reordered or shaped, so right-to-left locales
-  show their glyphs in left-to-right order.
+  locale code. Text gets 26.3's full text pipeline: `ArabicShaping` joins the
+  letters into the U+FE70..U+FEFF presentation forms (lam-alef collapses into
+  one ligature), then `FormattedBidiReorder`'s bidi rules (W1-W7, N0-N2) put
+  each string into visual order. The first strong character picks the base
+  direction, right-to-left runs reverse character by character with their
+  brackets and quotes mirrored, and Latin or number runs keep their own
+  order, so an Arabic name reads correctly on an English screen and English
+  names stay left to right on an Arabic one.
 
 Resident memory on the reference machine at 845x480 with the Options screen
 open: **145 MB with blur at 0 %** and **191-198 MB at 50 %** (sampled from
@@ -765,7 +780,11 @@ textures. Nothing is decoded up front and nothing is decoded on the UI thread:
   volume (`music/menu/menu1` … `menu4`, 0.4 on the game tracks), one random
   track after another with a 1 s gap, weighted like `sounds.json` does. Every
   screen here is a menu, so it keeps playing through Options and the other
-  pages, and it stops when Master or Music reaches 0% until both are back.
+  pages. `MusicManager`'s fade is reproduced: muting Master or Music fades the
+  track down at vanilla's 0.97 per tick and, once it is inaudible, stops it —
+  the voice, its decoder and its read-ahead buffer are released, and only the
+  track name and the second it reached stay. Raising the volume again seeks
+  back to that second and fades the same song in instead of starting another.
 
 The first launch fetches `sounds.json`, every numbered variant of the click
 and the four `music/menu` tracks (~7 MB); the 51 MB of `music/game` tracks
@@ -879,9 +898,12 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
   machine can actually create. Vanilla's remaining video rows (graphics,
   render distance, ...) and the language screen's "Force Unicode Font" toggle
   are also not implemented.
-- The bitmap font covers the default vanilla providers. Scripts that need
-  `unifont` (CJK, Arabic, Devanagari, ...) are not rendered, so those rows in
-  the language list fall back to the locale code.
+- The bidi pass implements UAX #9's weak/neutral rules and paired brackets
+  for single-line strings, but not explicit embedding/isolate controls (no
+  translation file uses them), and the mirror table covers the common bracket
+  and quote pairs rather than every `Bidi_Mirrored` code point. Arabic
+  shaping matches ICU's Forms-B table exactly, which means extended letters
+  such as Persian yeh stay in their base form as they do in vanilla.
 - Windows/macOS vsync and frame limiting are wired through the same code
   paths but could only be exercised on this Linux machine. On macOS/Metal a
   present blocks once the layer's three drawables are handed to the window
