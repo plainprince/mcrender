@@ -212,12 +212,13 @@ Remaining known gaps, reported but not gated:
 * Video Settings is this renderer's own Sodium-style page, so its comparison
   scenario was removed; `screen-video` still renders it for review.
 * The asset tree is the current release's (`download::VERSION = "26.3"`): the
-  client jar supplies the fonts, the widget sprites (`gui/sprites/widget/*`)
-  and `lang/en_us.json`, the asset index the other 144 locales, the panorama,
-  the sounds and the built-in packs, and `assets/.version` rebuilds the tree
-  when the version changes so old locales cannot linger. A locale name the
-  bitmap sheets cannot draw (CJK needs the unicode font, which is not loaded)
-  falls back to its code.
+  client jar supplies the bitmap font sheets, the widget sprites
+  (`gui/sprites/widget/*`) and `lang/en_us.json`; the asset index supplies the
+  other 144 locales, the panorama, the sounds, the built-in packs and the
+  unicode font (`font/include/unifont.json` plus the GNU Unifont hex
+  archives). `assets/.version` rebuilds the tree when the version changes so
+  old locales cannot linger. Every script 26.3 translates now draws, CJK and
+  Hangul included; a name with no glyph at all falls back to its code.
 * The Language and Resource Packs search fields (`gui.language.search`,
   `gui.packSelection.search`) are real `EditBox`es now. Both open focused —
   vanilla focuses them in `init`, which is why the highlighted border shows

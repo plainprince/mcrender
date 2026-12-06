@@ -1,8 +1,9 @@
 //! Vanilla language files (`assets/minecraft/lang/<code>.json`).
 //!
-//! Keys resolve against the selected locale and fall back to `en_us` and then
-//! to the key itself, exactly like `LanguageManager`. Value formatting follows
-//! the vanilla translation format: `%s`, `%1$s` and `%%`.
+//! Keys resolve against the selected locale, fall back to `en_us` from the same
+//! downloaded 26.3 tree, and then to the key itself, exactly like
+//! `LanguageManager`; no English string is compiled into the binary. Value
+//! formatting follows the vanilla translation format: `%s`, `%1$s` and `%%`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -126,15 +127,13 @@ impl LanguageManager {
     }
 
     fn raw(&self, key: &str) -> Option<&str> {
-        // The selected locale wins, then the current English strings, then the
-        // 1.20.1 `en_us` fallback, then the key itself.
+        // The selected locale wins, then `en_us` from the same 26.3 resource
+        // tree, then the key itself. Nothing is compiled in, so a pack's
+        // `lang/en_us.json` can retranslate any string too.
         if self.current != "en_us" {
             if let Some(text) = self.translations.get(&self.current).and_then(|map| map.get(key)) {
                 return Some(text);
             }
-        }
-        if let Some(text) = current_english(key) {
-            return Some(text);
         }
         self.translations.get("en_us")?.get(key).map(String::as_str)
     }
@@ -162,37 +161,6 @@ impl LanguageManager {
     pub fn format(&self, key: &str, args: &[&str]) -> String {
         format_args(self.raw(key).unwrap_or(key), args)
     }
-}
-
-/// Strings added to or renamed in `assets/minecraft/lang/en_us.json` after
-/// 1.20.1, copied from Mojang's current language files (1.21.11 and 26.4),
-/// the versions the chrome comes from. 1.20.1's language files have no UI
-/// row and no Music Frequency/Music Toast rows at all, still call the
-/// narrator and the mobs by their old names, and call the closed captions
-/// toggle differently, so the English fallback prefers these values. A
-/// selected locale still wins over this table and the pack's own strings
-/// therefore keep their translation.
-const CURRENT_EN: &[(&str, &str)] = &[
-    ("soundCategory.voice", "Narrator/Voice"),
-    ("soundCategory.hostile", "Hostile Mobs"),
-    ("soundCategory.neutral", "Friendly Mobs"),
-    ("soundCategory.ui", "UI"),
-    ("options.showSubtitles", "Closed Captions"),
-    ("options.music_frequency", "Music Frequency"),
-    ("options.music_frequency.default", "Default"),
-    ("options.music_frequency.frequent", "Frequent"),
-    ("options.music_frequency.constant", "Constant"),
-    ("options.musicToast", "Music Toast"),
-    ("options.musicToast.never", "Never"),
-    ("options.musicToast.pauseMenu", "Pause Menu"),
-    ("options.musicToast.pauseMenuAndToast", "Pause Menu and Toast"),
-];
-
-fn current_english(key: &str) -> Option<&'static str> {
-    CURRENT_EN
-        .iter()
-        .find(|(known, _)| *known == key)
-        .map(|(_, text)| *text)
 }
 
 fn parse_file(path: &Path) -> Result<HashMap<String, String>, String> {

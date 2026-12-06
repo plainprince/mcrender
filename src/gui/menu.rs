@@ -2043,9 +2043,9 @@ pub fn render_language(
             );
         }
         // Vanilla draws `language.name (language.region)`. The bitmap sheets
-        // cover Latin, Greek and Cyrillic, so most names render as-is; a
-        // script that needs the unicode font (CJK) falls back to the locale
-        // code instead of a row of missing glyphs.
+        // and 26.3's unifont cover every script the language list ships; a
+        // name with no glyph at all falls back to the locale code instead of
+        // a row of blank cells.
         let display = language.display();
         let label = if assets.font.covers(&display) {
             display

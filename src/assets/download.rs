@@ -10,6 +10,7 @@
 //!   textures/gui/sprites/widget/     (from the client jar)
 //!   textures/gui/title/background/   (from the asset index)
 //!   lang/*.json                      (from the asset index)
+//!   font/unifont*.zip                (from the asset index)
 //!   texts/splashes.txt               (from the client jar)
 //! assets/high_contrast/, assets/programmer_art/
 //!   (the built-in packs, unpacked from the index's resourcepack zips)
@@ -57,14 +58,13 @@ const PANORAMA_VERSIONS: [&str; 2] = ["1.20.1", "1.21.1"];
 /// The widget art moved out of 1.20.1's `gui/widgets.png` and `gui/slider.png`
 /// sheets into one file per sprite under `gui/sprites/`; the pack screen's
 /// arrows are `gui/sprites/transferable_list/`, one 32x32 cell each.
-const JAR_FILES: [&str; 28] = [
+const JAR_FILES: [&str; 27] = [
     "textures/font/ascii.png",
     "textures/font/accented.png",
     "textures/font/nonlatin_european.png",
     "font/default.json",
     "font/include/default.json",
     "font/include/space.json",
-    "font/include/unifont.json",
     "textures/gui/sprites/widget/button.png",
     "textures/gui/sprites/widget/button_highlighted.png",
     "textures/gui/sprites/widget/button_disabled.png",
@@ -92,9 +92,21 @@ const JAR_FILES: [&str; 28] = [
 /// Built-in resource packs, stored as zips in the asset index.
 const BUILTIN_PACKS: [&str; 2] = ["high_contrast", "programmer_art"];
 
+/// 26.3's unicode font ships through the asset index, not the client jar: the
+/// jar's `font/include/unifont.json` is an empty stub, and the provider JSON
+/// plus the GNU Unifont hex archives it names are index objects. Without them
+/// the languages that need the unicode font (CJK, Hangul, Arabic, Thai) cannot
+/// draw any of their text.
+const FONT_OBJECTS: [&str; 4] = [
+    "minecraft/font/include/unifont.json",
+    "minecraft/font/unifont.zip",
+    "minecraft/font/unifont_jp.zip",
+    "minecraft/font/unifont_pua.zip",
+];
+
 /// Titles likely to be present on disk after a normal start. If any is
 /// missing, the boot screen downloads (or repairs) the whole set.
-const REQUIRED: [&str; 29] = [
+const REQUIRED: [&str; 33] = [
     "assets/minecraft/textures/font/ascii.png",
     "assets/minecraft/textures/gui/sprites/widget/button.png",
     "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png",
@@ -124,6 +136,11 @@ const REQUIRED: [&str; 29] = [
     "assets/minecraft/textures/gui/sprites/icon/trial_available.png",
     "assets/minecraft/textures/gui/sprites/tooltip/background.png",
     "assets/minecraft/textures/gui/sprites/tooltip/frame.png",
+    // The unicode font's provider JSON and hex archives (see [`FONT_OBJECTS`]).
+    "assets/minecraft/font/include/unifont.json",
+    "assets/minecraft/font/unifont.zip",
+    "assets/minecraft/font/unifont_jp.zip",
+    "assets/minecraft/font/unifont_pua.zip",
 ];
 
 /// True when the asset tree this renderer needs is on disk *and* came from
@@ -573,6 +590,19 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
         }
     }
 
+    // 26.3's unifont: the provider JSON and the hex archives are index
+    // objects, so they are fetched here rather than out of the jar.
+    for key in FONT_OBJECTS {
+        let Some((hash, size)) = index_objects.get(key) else {
+            continue;
+        };
+        tasks.push(Task::Object {
+            hash: hash.clone(),
+            size: *size,
+            dest: root.join("assets").join(key),
+        });
+    }
+
     // The menu's sounds: `sounds.json` plus every file the events it plays
     // name. Only the button click and the `music/menu` tracks are wanted;
     // resolving them through the registry keeps the list Mo jang's, not ours.
@@ -702,12 +732,12 @@ fn run(root: &Path, force: bool, reporter: &mut Reporter) -> Result<(), String> 
                 reporter.advance(0);
             }
             Task::Object { hash, size, dest } => {
-                if !force && dest.is_file() {
-                    let existing = dest.metadata().map(|meta| meta.len()).unwrap_or(0);
-                    if existing > 0 {
-                        reporter.advance(size);
-                        continue;
-                    }
+                // A file of the wrong size is not the object (an older tree's
+                // empty `font/include/unifont.json` stub, for instance), so it
+                // is fetched again instead of being kept.
+                if !force && dest.metadata().map(|meta| meta.len() == size).unwrap_or(false) {
+                    reporter.advance(size);
+                    continue;
                 }
                 reporter.message(format!(
                     "Downloading {}/{}",

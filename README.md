@@ -15,9 +15,10 @@ A fresh checkout contains no Mojang art. The first start opens a
 **Downloading Assets** screen and fetches, straight from Mojang's public
 servers, everything the menu draws:
 
-- the current release's client jar (fonts, GUI widget sprites, splash text,
-  pack icon) and that version's asset index (title panorama, overlay, every
-  language file, the menu's `sounds.json`, button click and menu music),
+- the current release's client jar (bitmap font sheets, GUI widget sprites,
+  splash text, pack icon) and that version's asset index (title panorama,
+  overlay, every language file, the menu's `sounds.json`, the GNU Unifont
+  archives behind the unicode font, button click and menu music),
 - the two built-in packs `high_contrast` and `programmer_art`, from the
   index's `minecraft/resourcepacks/*.zip`,
 - the menu chrome the jar does not carry (list wash and the two separators)
@@ -349,10 +350,15 @@ disabledBackends:     # comma-separated backends that failed to start
   are *parsed*: the list needs just each file's `language.name`/`language.region`
   strings, which are read out of the text without a full parse. Parsing all of
   them eagerly cost ~180 MB of the process's resident memory.
-* Text uses the vanilla font providers (`ascii.png`, `accented.png`,
-  `nonlatin_european.png`) with per-glyph advances, so Latin-1, Greek, Cyrillic
-  and Hebrew render without a separate unicode font. Text is not bidi-reordered
-  or shaped, so right-to-left locales show their glyphs in left-to-right order.
+* Text uses the vanilla font providers with per-glyph advances: the bitmap
+  sheets (`ascii.png`, `accented.png`, `nonlatin_european.png`) for
+  Latin-1, Greek, Cyrillic and Hebrew, plus 26.3's `unihex` providers over the
+  index's GNU Unifont archives (`font/unifont.zip`, 114 432 code points). A
+  unifont glyph is rasterised into a 1-bit texture the first time it is drawn
+  and sampled at half size, so CJK, Hangul, Arabic, Thai and Devanagari labels
+  render with the same spacing as vanilla instead of falling back to the
+  locale code. Text is not bidi-reordered or shaped, so right-to-left locales
+  show their glyphs in left-to-right order.
 
 Resident memory on the reference machine at 845x480 with the Options screen
 open: **145 MB with blur at 0 %** and **191-198 MB at 50 %** (sampled from
@@ -736,10 +742,9 @@ textures. Nothing is decoded up front and nothing is decoded on the UI thread:
   Music Frequency | Music Toast. Volume labels are
   `options.percent_value` ("Music: 100%"), 0 is vanilla's "OFF"; the
   toggle reads "Closed Captions: OFF", cycles "Music Frequency: Default".
-  Every label resolves through the language keys: the downloaded `en_us`
-  supplies 26.3's strings, and the few names the renderer knows that are not
-  in it (Narrator/Voice, Hostile/Friendly Mobs, UI) still fall back to the
-  English strings in `src/assets/lang.rs`; a selected locale always wins. Sliders apply
+  Every label resolves through the language keys: the downloaded 26.3
+  `en_us` supplies the English strings (nothing is compiled in, so a pack can
+  retranslate them too) and a selected locale always wins. Sliders apply
   immediately and save on release; toggles and cycles apply and save on
   click. The Device row cycles "" (System Default) and the devices the
   backend lists, then reopens the output; a device that cannot be opened
