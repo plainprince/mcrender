@@ -129,7 +129,42 @@ impl App {
             settings.backend = options.backend.as_key().to_owned();
         }
 
-        let mut screens: Vec<ScreenId> = options.screen.into_iter().collect();
+        // A sub-screen pushed directly by `--screen` keeps the pages it is
+        // normally reached through underneath it, so Cancel/Escape walks back
+        // the same way a click would.
+        let mut screens: Vec<ScreenId> = match options.screen {
+            Some(screen @ (ScreenId::Customize
+            | ScreenId::GameRules
+            | ScreenId::Experiments
+            | ScreenId::DataPacks)) => vec![ScreenId::CreateWorld, screen],
+            Some(ScreenId::Presets) => vec![
+                ScreenId::CreateWorld,
+                ScreenId::Customize,
+                ScreenId::Presets,
+            ],
+            Some(screen) => vec![screen],
+            None => Vec::new(),
+        };
+        // The customize captures need the world type that carries an editor.
+        let mut create_world = worlds::CreateWorldState::default();
+        if let Some(tab) = options.screen_tab {
+            create_world.tab = tab.min(2);
+        }
+        if let Some(world_type) = options.screen_world_type {
+            create_world.world_type = world_type.min(4);
+        }
+        let customize_kind = worlds::customize_kind(create_world.world_type)
+            .unwrap_or(worlds::CustomizeKind::Flat);
+        let mut customize = worlds::CustomizeState::default();
+        if customize_kind == worlds::CustomizeKind::SingleBiome {
+            // `setSelected` scrolls the generator's own biome into view.
+            let ui = Ui::new(
+                options.width.max(1),
+                options.height.max(1),
+                settings.gui_scale,
+            );
+            customize.biome_scroll = worlds::initial_biome_scroll(ui);
+        }
         // No stored account and the chooser was not skipped: ask once at
         // startup instead of leaving the game without an identity.
         let wants_accounts = assets.is_some() && accounts.list.is_empty() && screens.is_empty();
@@ -142,7 +177,16 @@ impl App {
         let initial_focus = match screens.last().copied() {
             Some(ScreenId::Language) => Some(menu::LANGUAGE_SEARCH_ID),
             Some(ScreenId::ResourcePack) => Some(packscreen::SEARCH_ID),
-            Some(ScreenId::CreateWorld) => Some(worlds::CREATE_NAME_ID),
+            Some(ScreenId::CreateWorld) if options.screen_tab.unwrap_or(0) == 0 => {
+                Some(worlds::CREATE_NAME_ID)
+            }
+            // The buffet editor focuses its search box in `init`.
+            Some(ScreenId::Customize)
+                if options.screen_world_type == Some(4)
+                    && customize_kind == worlds::CustomizeKind::SingleBiome =>
+            {
+                Some(worlds::CUSTOMIZE_BIOME_SEARCH_ID)
+            }
             _ => None,
         };
         // `--screen realms` opens the page the Realms button leads to, which
@@ -204,7 +248,17 @@ impl App {
             sound_screen: SoundState::default(),
             singleplayer: worlds::SelectWorldState::default(),
             multiplayer: worlds::MultiplayerState::default(),
-            create_world: worlds::CreateWorldState::default(),
+            create_world,
+            customize: customize.clone(),
+            customize_kind,
+            game_rules: worlds::GameRulesState::default(),
+            experiments: worlds::ExperimentsState::default(),
+            data_packs: worlds::DataPacksState::default(),
+            presets: {
+                let mut presets = worlds::PresetsState::default();
+                presets.export = worlds::customize_export(&customize);
+                presets
+            },
             warning_checked: false,
             video,
             menu_focus: initial_focus,
@@ -309,6 +363,17 @@ struct App {
     multiplayer: worlds::MultiplayerState,
     /// Tab and values of the Create New World form.
     create_world: worlds::CreateWorldState,
+    /// Superflat layers and single-biome choice of the Customize page, and
+    /// which of the two editors the world type opened.
+    customize: worlds::CustomizeState,
+    customize_kind: worlds::CustomizeKind,
+    /// Values of the Game Rules and Experiments pages.
+    game_rules: worlds::GameRulesState,
+    experiments: worlds::ExperimentsState,
+    /// Search and scroll of the data-pack page.
+    data_packs: worlds::DataPacksState,
+    /// `PresetFlatWorldScreen`'s selection and export text.
+    presets: worlds::PresetsState,
     /// "Do not show this screen again" on the third-party play warning. It is
     /// local to the dialog and only written to `options.txt` on Proceed.
     warning_checked: bool,
@@ -437,6 +502,29 @@ impl App {
                 ui,
                 &self.create_world,
             ),
+            ScreenId::Customize => worlds::customize_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                self.customize_kind,
+                &self.customize,
+            ),
+            ScreenId::GameRules => worlds::game_rules_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+            ),
+            ScreenId::Experiments => worlds::experiments_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+            ),
+            ScreenId::DataPacks => worlds::data_packs_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+            ),
+            ScreenId::Presets => worlds::presets_widgets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &self.presets,
+            ),
             ScreenId::Language => menu::language_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui),
             ScreenId::ResourcePack => packscreen::pack_widgets(self.assets.as_ref().expect(ASSETS_LOADED), ui),
             ScreenId::McRender => crate::gui::config::widgets(
@@ -503,7 +591,13 @@ impl App {
                         worlds::CREATE_NAME_ID | worlds::CREATE_SEED_ID
                     ))
                     || (screen == ScreenId::Language && id == menu::LANGUAGE_SEARCH_ID)
-                    || (screen == ScreenId::ResourcePack && id == packscreen::SEARCH_ID) =>
+                    || (screen == ScreenId::ResourcePack && id == packscreen::SEARCH_ID)
+                    || (screen == ScreenId::Customize
+                        && id == worlds::CUSTOMIZE_BIOME_SEARCH_ID)
+                    || (screen == ScreenId::GameRules
+                        && id == worlds::GAME_RULES_SEARCH_ID)
+                    || (screen == ScreenId::DataPacks
+                        && id == worlds::DATA_PACKS_SEARCH_ID) =>
             {
                 CursorIcon::Text
             }
@@ -696,6 +790,42 @@ impl App {
                 ui,
                 mouse,
                 &mut self.create_world,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Customize => worlds::click_customize(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                self.customize_kind,
+                &mut self.customize,
+                &mut self.menu_focus,
+            ),
+            ScreenId::GameRules => worlds::click_game_rules(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.game_rules,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Experiments => worlds::click_experiments(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.experiments,
+                &mut self.menu_focus,
+            ),
+            ScreenId::DataPacks => worlds::click_data_packs(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            ScreenId::Presets => worlds::click_presets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.presets,
+                &mut self.customize,
                 &mut self.menu_focus,
             ),
             ScreenId::Options => menu::click_options(
@@ -985,6 +1115,67 @@ impl App {
                 ui,
                 mouse,
                 &self.create_world,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Customize) => worlds::render_customize(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                self.customize_kind,
+                &self.customize,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::GameRules) => worlds::render_game_rules(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.game_rules,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Experiments) => worlds::render_experiments(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.experiments,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::DataPacks) => worlds::render_data_packs(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.data_packs,
+                panorama,
+                fov_degrees,
+                self.settings.menu_blur * 10,
+                background,
+                focus,
+            ),
+            Some(ScreenId::Presets) => worlds::render_presets(
+                frame,
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &self.presets,
                 panorama,
                 fov_degrees,
                 self.settings.menu_blur * 10,
@@ -1572,6 +1763,42 @@ impl App {
                 &mut self.create_world,
                 &mut self.menu_focus,
             ),
+            Some(ScreenId::Customize) => worlds::click_customize(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                self.customize_kind,
+                &mut self.customize,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::GameRules) => worlds::click_game_rules(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.game_rules,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::Experiments) => worlds::click_experiments(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.experiments,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::DataPacks) => worlds::click_data_packs(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.menu_focus,
+            ),
+            Some(ScreenId::Presets) => worlds::click_presets(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                mouse,
+                &mut self.presets,
+                &mut self.customize,
+                &mut self.menu_focus,
+            ),
             Some(ScreenId::Missing) => {
                 menu::click_missing(ui, mouse, &mut self.menu_focus)
             }
@@ -1618,13 +1845,25 @@ impl App {
         };
         let ui = self.ui();
         let mouse = self.mouse_gui(ui);
-        // A held language scrollbar is the only list drag in the app; it must
-        // run before the slider capture check, which is a different gesture.
+        // A held list scrollbar is not a slider drag, so both are handled
+        // before the slider capture check.
         if screen == ScreenId::Language && self.language.scrolling {
             menu::drag_language(
                 self.assets.as_ref().expect(ASSETS_LOADED),
                 ui,
                 &mut self.language,
+                mouse.1 as f64,
+            );
+            return;
+        }
+        if screen == ScreenId::Customize
+            && self.customize_kind == worlds::CustomizeKind::SingleBiome
+            && self.customize.biome_scrolling
+        {
+            worlds::drag_biome(
+                self.assets.as_ref().expect(ASSETS_LOADED),
+                ui,
+                &mut self.customize,
                 mouse.1 as f64,
             );
             return;
@@ -1904,6 +2143,32 @@ impl App {
         if screen == ScreenId::CreateWorld {
             self.create_world = worlds::CreateWorldState::default();
         }
+        if screen == ScreenId::Customize {
+            // `CreateWorldScreen.openPresetEditor`: the world type decides
+            // which editor opens, so the kind is captured here instead of
+            // being re-derived on every frame.
+            self.customize = worlds::CustomizeState::default();
+            self.customize_kind = worlds::customize_kind(self.create_world.world_type)
+                .unwrap_or(worlds::CustomizeKind::Flat);
+            if self.customize_kind == worlds::CustomizeKind::SingleBiome {
+                // `CreateBuffetWorldScreen.init` selects the generator's biome,
+                // and `setSelected` scrolls it into view.
+                self.customize.biome_scroll = worlds::initial_biome_scroll(self.ui());
+            }
+        }
+        if screen == ScreenId::GameRules {
+            self.game_rules = worlds::GameRulesState::default();
+        }
+        if screen == ScreenId::Experiments {
+            self.experiments = worlds::ExperimentsState::default();
+        }
+        if screen == ScreenId::DataPacks {
+            self.data_packs = worlds::DataPacksState::default();
+        }
+        if screen == ScreenId::Presets {
+            self.presets = worlds::PresetsState::default();
+            self.presets.export = worlds::customize_export(&self.customize);
+        }
         if screen == ScreenId::Language {
             self.language = LanguageState::default();
         }
@@ -1919,6 +2184,13 @@ impl App {
             // `CreateWorldScreen.init` focuses the world-name box: typing
             // right after opening the page names the world.
             ScreenId::CreateWorld => Some(worlds::CREATE_NAME_ID),
+            // The buffet editor, game rules and data packs all focus their
+            // search box in `init`; the flat editor has none.
+            ScreenId::Customize if self.customize_kind == worlds::CustomizeKind::SingleBiome => {
+                Some(worlds::CUSTOMIZE_BIOME_SEARCH_ID)
+            }
+            ScreenId::GameRules => Some(worlds::GAME_RULES_SEARCH_ID),
+            ScreenId::DataPacks => Some(worlds::DATA_PACKS_SEARCH_ID),
             _ => None,
         };
         self.drag_slider = None;
@@ -1999,6 +2271,16 @@ impl App {
         match self.screens.last().copied() {
             Some(ScreenId::Language) => self.menu_focus == Some(menu::LANGUAGE_SEARCH_ID),
             Some(ScreenId::ResourcePack) => self.menu_focus == Some(packscreen::SEARCH_ID),
+            Some(ScreenId::Customize) => {
+                self.customize_kind == worlds::CustomizeKind::SingleBiome
+                    && self.menu_focus == Some(worlds::CUSTOMIZE_BIOME_SEARCH_ID)
+            }
+            Some(ScreenId::GameRules) => {
+                self.menu_focus == Some(worlds::GAME_RULES_SEARCH_ID)
+            }
+            Some(ScreenId::DataPacks) => {
+                self.menu_focus == Some(worlds::DATA_PACKS_SEARCH_ID)
+            }
             _ => false,
         }
     }
@@ -2010,6 +2292,9 @@ impl App {
         let text = match self.screens.last().copied() {
             Some(ScreenId::Language) => &mut self.language.search,
             Some(ScreenId::ResourcePack) => &mut self.pack_screen.search,
+            Some(ScreenId::Customize) => &mut self.customize.biome_search,
+            Some(ScreenId::GameRules) => &mut self.game_rules.search,
+            Some(ScreenId::DataPacks) => &mut self.data_packs.search,
             _ => return false,
         };
         match &event.logical_key {
@@ -2038,6 +2323,12 @@ impl App {
                 Some(ScreenId::ResourcePack) => {
                     self.pack_screen.available_scroll = 0;
                     self.pack_screen.selected_scroll = 0;
+                }
+                Some(ScreenId::Customize) => self.customize.biome_scroll = 0,
+                Some(ScreenId::GameRules) => self.game_rules.scroll = 0,
+                Some(ScreenId::DataPacks) => {
+                    self.data_packs.available_scroll = 0;
+                    self.data_packs.selected_scroll = 0;
                 }
                 _ => {}
             }
@@ -2352,7 +2643,15 @@ impl App {
         let size = window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
         let previous = self.backend;
-        self.renderer = None;
+        // Release the old context before the new one is created. Dropping it
+        // implicitly (by overwriting the field) only happens at the assignment,
+        // but the teardown is lazy and the old device can outlive it; two live
+        // contexts on one window waste their drivers' memory, and on macOS a
+        // Metal surface still attached to the view can hang the GL context
+        // that takes over (and the reverse).
+        if let Some(renderer) = self.renderer.take() {
+            renderer.release();
+        }
         self.frame = None;
         match Renderer::create_with_fallback(
             &window,
@@ -2451,6 +2750,42 @@ impl App {
             }
             Some(ScreenId::Multiplayer) => {
                 worlds::scroll_multiplayer(ui, &mut self.multiplayer, vertical);
+            }
+            Some(ScreenId::Customize) => {
+                worlds::scroll_customize(
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    self.customize_kind,
+                    &mut self.customize,
+                    vertical,
+                );
+            }
+            Some(ScreenId::GameRules) => {
+                worlds::scroll_game_rules(
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    &mut self.game_rules,
+                    vertical,
+                );
+            }
+            Some(ScreenId::Experiments) => {
+                worlds::scroll_experiments(
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    &mut self.experiments,
+                    vertical,
+                );
+            }
+            Some(ScreenId::DataPacks) => {
+                worlds::scroll_data_packs(
+                    self.assets.as_ref().expect(ASSETS_LOADED),
+                    ui,
+                    &mut self.data_packs,
+                    vertical,
+                );
+            }
+            Some(ScreenId::Presets) => {
+                worlds::scroll_presets(ui, &mut self.presets, vertical);
             }
             _ => {}
         }
@@ -2620,6 +2955,7 @@ impl ApplicationHandler for App {
                 } else if !self.mouse_down && was_down {
                     self.drag_slider = None;
                     self.language.scrolling = false;
+                    self.customize.biome_scrolling = false;
                     match self.screens.last().copied() {
                         Some(ScreenId::Options)
                         | Some(ScreenId::Accessibility)

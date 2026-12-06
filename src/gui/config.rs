@@ -619,7 +619,7 @@ pub fn widgets(ui: Ui, accounts: &Accounts, state: &State, installed: bool) -> W
         }
     }
     widgets.button(
-        Rect::new(ui.width / 2 - 75, ui.height - 28, 150, 20),
+        Rect::new(ui.width / 2 - 75, ui.height - 26, 150, 20),
         "Done",
         DONE_ID,
     );

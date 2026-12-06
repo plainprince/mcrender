@@ -249,6 +249,13 @@ struct Core {
 }
 
 impl Core {
+    /// Destroy the backend device now instead of when its last internal
+    /// reference goes away. Pipelines, bind groups and buffers still held by
+    /// `self` are dropped afterwards, which wgpu allows.
+    fn release(self) {
+        self.device.destroy();
+    }
+
     fn new(
         backend: wgpu::Backend,
         device: wgpu::Device,
@@ -895,6 +902,29 @@ impl WgpuSurface {
     /// Drop every uploaded texture and panorama cubemap. Their ids are unique
     /// per decode, so after a resource reload nothing old can be reused and
     /// keeping the bind groups alive would only leak GPU memory.
+    /// Tear the context down before another backend takes the window.
+    ///
+    /// Dropping the surface alone leaves the destruction order to the struct's
+    /// field order and to the driver's lazy release, so a switch can build the
+    /// next context while the old device — and, on macOS, the `CAMetalLayer`
+    /// attached to the view — is still alive. Releasing explicitly drops the
+    /// presented frame, detaches the surface from the window and destroys the
+    /// device, so the next backend starts from a clean window.
+    pub fn release(self) {
+        println!("[wgpu] released {}", self.name());
+        let Self {
+            core,
+            surface,
+            target,
+            ..
+        } = self;
+        drop(target);
+        // The swapchain goes first: dropping the surface removes the layer from
+        // the window, which is what lets a GL context attach to it on macOS.
+        drop(surface);
+        core.release();
+    }
+
     /// Drop uploads whose `Texture` is gone; unchanged art keeps its GPU copy.
     pub fn purge_dead_textures(&mut self) {
         self.core

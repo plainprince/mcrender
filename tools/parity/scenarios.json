@@ -142,7 +142,7 @@
       "name": "singleplayer",
       "masks": "screen",
       "strict": false,
-      "why": "With no worlds saved, 26.3's Singleplayer opens Create World directly, so both sides now show a create-world form (Game/World/More tabs on vanilla, Game/World/Drops here).",
+      "why": "With no worlds saved, 26.3's Singleplayer opens Create World directly, so both sides show a create-world form with the same three 124 px tabs.",
       "steps": [
         {
           "click": [
@@ -153,6 +153,349 @@
       ],
       "mcrender": {
         "screen": "createworld"
+      }
+    },
+    {
+      "name": "createworld-world",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "Create World's World tab: the seed group and SwitchGrid use the 310 px grid, and the footer sits at height - 26.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2-1",
+            12
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "createworldworld"
+      }
+    },
+    {
+      "name": "createworld-more",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "Create World's More tab: Game Rules, Experiments and Data Packs on the 210 px grid.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2+123",
+            12
+          ]
+        }
+      ],
+      "mcrender": {
+        "screen": "createworldmore"
+      }
+    },
+    {
+      "name": "createworld-customize-flat",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "Superflat layer editor: 220 px centred rows inside the full-width list, with the two-row 64 px footer.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2-1",
+            12
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2-80",
+            85
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2+80",
+            85
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "customizeflat"
+      }
+    },
+    {
+      "name": "createworld-customize-biome",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "Single Biome picker: the 40 px header's search box and the 220 px biome rows.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2-1",
+            12
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2-80",
+            85
+          ]
+        },
+        {
+          "wait": 200
+        },
+        {
+          "click": [
+            "w/2-80",
+            85
+          ]
+        },
+        {
+          "wait": 200
+        },
+        {
+          "click": [
+            "w/2-80",
+            85
+          ]
+        },
+        {
+          "wait": 200
+        },
+        {
+          "click": [
+            "w/2-80",
+            85
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2+80",
+            85
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "customizesinglebiome"
+      }
+    },
+    {
+      "name": "createworld-presets",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "PresetFlatWorldScreen: share label, export box and the 24 px preset rows from y 80.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2-1",
+            12
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2-80",
+            85
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2+80",
+            85
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2+80",
+            "h-44"
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "presets"
+      }
+    },
+    {
+      "name": "createworld-gamerules",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "WorldCreationGameRulesScreen: search header and the category/rule list.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2+123",
+            12
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2",
+            91
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "gamerules"
+      }
+    },
+    {
+      "name": "createworld-experiments",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "ExperimentsScreen: the warning text over the 310 px switch list.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2+123",
+            12
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2",
+            119
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "experiments"
+      }
+    },
+    {
+      "name": "createworld-datapacks",
+      "masks": "worldcreation",
+      "strict": false,
+      "why": "Data Pack selection: the two 200 px lists and the 49 px header.",
+      "steps": [
+        {
+          "click": [
+            "w/2",
+            "h/4+58"
+          ]
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "click": [
+            "w/2+123",
+            12
+          ]
+        },
+        {
+          "wait": 500
+        },
+        {
+          "click": [
+            "w/2",
+            147
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "mcrender": {
+        "screen": "datapacks"
       }
     },
     {

@@ -90,6 +90,21 @@ impl Renderer {
         Ok(Self::Wgpu(WgpuSurface::new(window.clone(), backends)?))
     }
 
+    /// Tear the current context down before another backend takes the window.
+    ///
+    /// A switch has to leave no backend context behind: a live wgpu device and
+    /// a fresh GL context (or the reverse) cannot sensibly share a window, and
+    /// every retained context costs its driver's memory. `WgpuSurface` drops
+    /// its surface and destroys its device explicitly; the GL surface already
+    /// declares its fields in teardown order (surface, context, display).
+    pub fn release(self) {
+        match self {
+            Self::Software { presenter, .. } => drop(presenter),
+            Self::Wgpu(surface) => surface.release(),
+            Self::Gl(surface) => drop(surface),
+        }
+    }
+
     /// Drop cached GPU textures. Sprite sheets and the ten GUI textures are
     /// re-uploaded lazily on the next frame, so this is only worth doing when
     /// the texture set itself changed: a resource reload replaces every

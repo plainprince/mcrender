@@ -9,7 +9,7 @@
 //! first entry two pixels below the list's top edge, so the 13 px header entry
 //! sits at `y = 51` and the first pack row at `y = 64`; `Entry.getContentX/Y`
 //! inset each row by another two pixels. The two footer buttons are 150x20 at
-//! `height - 27`.
+//! `height - 26` (the 20 px row centred in the 33 px footer).
 //!
 //! Modern versions draw this screen over the rotating panorama like every
 //! other menu: the backdrop is the panorama (blurred when the menu blur is
@@ -235,8 +235,9 @@ pub fn pack_widgets(assets: &Assets, ui: Ui) -> Widgets {
     let mut widgets = Widgets::new();
     // The search box is added before the footer buttons, matching `init`.
     widgets.text_field(search_rect(ui), SEARCH_ID);
-    // The 33 px footer centres the 20 px button row: `height - 33 + 6`.
-    let y = ui.height - LIST_BOTTOM_GAP + (LIST_BOTTOM_GAP - BUTTON_HEIGHT) / 2;
+    // The 33 px footer centres the 20 px button row; `FrameLayout` rounds the
+    // 6.5 px offset up, so the row starts at `height - 33 + 7`.
+    let y = ui.height - LIST_BOTTOM_GAP + (LIST_BOTTOM_GAP - BUTTON_HEIGHT + 1) / 2;
     widgets.button(
         Rect::new(ui.width / 2 - 154, y, BUTTON_WIDTH, BUTTON_HEIGHT),
         assets.text("pack.openFolder"),

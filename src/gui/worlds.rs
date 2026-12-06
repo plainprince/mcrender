@@ -32,11 +32,11 @@
 
 use std::sync::Arc;
 
-use crate::assets::Assets;
-use crate::gfx::{Frame, Painter, PanoramaFaces};
+use crate::assets::{Assets, Texture};
+use crate::gfx::{Filter, Frame, Painter, PanoramaFaces};
 use crate::gui::menu::{self, Action, ScreenId};
 use crate::gui::panorama::Panorama;
-use crate::gui::widget::{self, Hit, Widgets};
+use crate::gui::widget::{self, ButtonState, Hit, Widgets};
 use crate::gui::{Rect, Ui};
 
 const WHITE: u32 = 0xFFFF_FFFF;
@@ -176,12 +176,32 @@ const DIFFICULTIES: [&str; 4] = [
     "options.difficulty.hard",
 ];
 const WORLD_TYPES: [&str; 5] = [
-    "selectWorld.mapType.normal",
+    // 26.3's `WorldPresets.NORMAL` is titled `generator.minecraft.normal`
+    // ("Default"); the legacy `selectWorld.mapType.normal` key says "Normal".
+    "generator.minecraft.normal",
     "generator.minecraft.flat",
     "generator.minecraft.large_biomes",
     "generator.minecraft.amplified",
     "generator.minecraft.single_biome_surface",
 ];
+
+/// `WorldCreationUiState.getPresetEditor`: only the flat and single-biome
+/// world types carry a preset editor, which is what enables Customize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomizeKind {
+    /// `CreateFlatWorldScreen`: the superflat layer editor.
+    Flat,
+    /// `CreateBuffetWorldScreen`: the single-biome picker.
+    SingleBiome,
+}
+
+pub fn customize_kind(world_type: usize) -> Option<CustomizeKind> {
+    match world_type {
+        1 => Some(CustomizeKind::Flat),
+        4 => Some(CustomizeKind::SingleBiome),
+        _ => None,
+    }
+}
 
 fn list_rect(ui: Ui, top: i32, bottom_gap: i32) -> Rect {
     Rect::new(0, top, ui.width, (ui.height - bottom_gap - top).max(0))
@@ -476,8 +496,11 @@ pub fn create_name_rect(ui: Ui) -> Rect {
 
 /// `WorldTab`'s seed row: `Seed for the world generator` over the 308x20 box.
 pub fn create_seed_rect(ui: Ui) -> Rect {
+    // `WorldTab`'s seed group spans both 150 px columns and the 10 px gap
+    // between them: 310 px starting at the grid's own left edge. The grid is
+    // 310 px wide and centred, so the 308 px box starts one pixel inside it.
     Rect::new(
-        ui.width / 2 - 154,
+        ui.width / 2 - 155,
         world_top(ui) + 20 + ROW_GAP + LABEL_HEIGHT + LABEL_GAP,
         308,
         20,
@@ -577,15 +600,30 @@ pub fn create_world_widgets(assets: &Assets, ui: Ui, state: &CreateWorldState) -
                 assets.text(WORLD_TYPES[state.world_type]),
                 CREATE_WORLD_TYPE_ID,
             );
-            widgets.button(
-                Rect::new(center + 5, top, 150, BUTTON_HEIGHT),
-                assets.text("selectWorld.customizeType"),
-                CREATE_CUSTOMIZE_ID,
-            );
+            // `WorldTab` enables Customize only while the selected world type
+            // has a `PresetEditor`: Superflat and Single Biome. The other
+            // types have no customization screen, so the button keeps the
+            // disabled sprite and does not take clicks or Tab focus.
+            let customize = Rect::new(center + 5, top, 150, BUTTON_HEIGHT);
+            if customize_kind(state.world_type).is_some() {
+                widgets.button(
+                    customize,
+                    assets.text("selectWorld.customizeType"),
+                    CREATE_CUSTOMIZE_ID,
+                );
+            } else {
+                widgets.disabled_button(
+                    customize,
+                    assets.text("selectWorld.customizeType"),
+                    CREATE_CUSTOMIZE_ID,
+                );
+            }
             widgets.text_field(create_seed_rect(ui), CREATE_SEED_ID);
             // `SwitchGrid`: a 266 px label cell and a right-aligned 44 px
-            // ON/OFF cycle, with 4 px between the two rows.
-            let switches = top + 20 + ROW_GAP + 33 + ROW_GAP;
+            // ON/OFF cycle. Its builder puts two zero-high spacer cells in row
+            // 0 and uses `rowSpacing(4)`, so the first labelled row starts
+            // 4 px below the layout top; the two 20 px rows follow.
+            let switches = top + 20 + ROW_GAP + 33 + ROW_GAP + 4;
             widgets.button(
                 Rect::new(center + 111, switches, 44, BUTTON_HEIGHT),
                 assets.text(if state.structures { "options.on" } else { "options.off" }),
@@ -612,17 +650,2439 @@ pub fn create_world_widgets(assets: &Assets, ui: Ui, state: &CreateWorldState) -
             }
         }
     }
+    // `HeaderAndFooterLayout`'s 33 px footer centres the 20 px button row:
+    // `height - 33 + round((33 - 20) / 2)` is `height - 26`.
     widgets.button(
-        Rect::new(center - 154, ui.height - 28, 150, BUTTON_HEIGHT),
+        Rect::new(center - 154, ui.height - 26, 150, BUTTON_HEIGHT),
         assets.text("selectWorld.create"),
         CREATE_CREATE_ID,
     );
     widgets.button(
-        Rect::new(center + 4, ui.height - 28, 150, BUTTON_HEIGHT),
+        Rect::new(center + 4, ui.height - 26, 150, BUTTON_HEIGHT),
         assets.text("gui.cancel"),
         CREATE_CANCEL_ID,
     );
     widgets
+}
+
+// ---------------------------------------------------------------------------
+// Create New World's sub-screens
+// ---------------------------------------------------------------------------
+//
+// The pages behind the World tab's Customize button and the More tab's three
+// buttons. Geometry is read from the 26.3 classes:
+//
+// * `CreateFlatWorldScreen`: a `HeaderAndFooterLayout(screen, 33, 64)` whose
+//   33 px header centres the title, a full-width layer list in the contents and
+//   a two-row footer (Remove Layer | Presets, then Done | Cancel).
+// * `CreateBuffetWorldScreen`: a 40 px header (title over a 200x15 search box),
+//   the biome list and a 33 px footer with Done | Cancel.
+// * `AbstractGameRulesScreen`: a 36 px header (title over the 200x15
+//   `gui.game_rule.search` box), a 24 px-row rule list grouped by category and
+//   a 33 px footer with Done | Cancel.
+// * `ExperimentsScreen`: the warning text over a 299 px-wide switch grid in a
+//   130 px scroll area, with Done | Cancel in the 33 px footer.
+// * `PackSelectionScreen` in its data-pack mode: the same 49 px header and two
+//   200 px lists as the resource-pack page, titled `dataPack.title`.
+// * `PresetFlatWorldScreen`: title at `y = 8`, the share label over a 20 px
+//   export box, a list of nine built-in presets from `y = 80` to
+//   `height - 37`, and Use Preset | Cancel at `height - 28`. Its rows are 24 px
+//   and, like both customisation lists, 220 px wide and centred.
+//
+// The app opens them through `ScreenId::{Customize, Presets, GameRules,
+// Experiments, DataPacks}`; Done and Cancel pop back to Create New World, and
+// the presets page sits above the flat editor.
+
+pub const CUSTOMIZE_REMOVE_LAYER_ID: u32 = 600;
+pub const CUSTOMIZE_PRESETS_ID: u32 = 601;
+pub const CUSTOMIZE_DONE_ID: u32 = 602;
+pub const CUSTOMIZE_CANCEL_ID: u32 = 603;
+pub const CUSTOMIZE_BIOME_SEARCH_ID: u32 = 604;
+
+pub const GAME_RULES_SEARCH_ID: u32 = 610;
+pub const GAME_RULES_DONE_ID: u32 = 611;
+pub const GAME_RULES_CANCEL_ID: u32 = 612;
+
+pub const EXPERIMENTS_DONE_ID: u32 = 620;
+pub const EXPERIMENTS_CANCEL_ID: u32 = 621;
+
+pub const DATA_PACKS_SEARCH_ID: u32 = 630;
+pub const DATA_PACKS_OPEN_FOLDER_ID: u32 = 631;
+pub const DATA_PACKS_DONE_ID: u32 = 632;
+
+/// `MenuTabBar`-less pages share the footer-button geometry: 150 px wide, 8 px
+/// apart, centred.
+const SUB_BUTTON_WIDTH: i32 = 150;
+const SUB_BUTTON_GAP: i32 = 8;
+/// `HeaderAndFooterLayout.addTitleHeader` centres the 9 px title in 33 px.
+const SUB_TITLE_Y: i32 = 12;
+
+fn sub_footer_y(ui: Ui) -> i32 {
+    // `HeaderAndFooterLayout` centres the 20 px row in its 33 px footer and
+    // `FrameLayout` rounds the 6.5 px offset up: `height - 33 + 7`.
+    ui.height - 33 + 7
+}
+
+fn sub_buttons(ui: Ui) -> (i32, i32) {
+    let left = ui.width / 2 - (SUB_BUTTON_WIDTH * 2 + SUB_BUTTON_GAP) / 2;
+    (left, left + SUB_BUTTON_WIDTH + SUB_BUTTON_GAP)
+}
+
+fn draw_underlined(
+    painter: &mut Painter,
+    assets: &Assets,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: u32,
+) {
+    assets.font.draw_bold(painter, text, x, y, color, true);
+    let width = assets.font.width_bold(text);
+    painter.fill(&assets.white, Rect::new(x - 1, y + 8, width + 1, 1), color);
+}
+
+/// Plain underlined text. `CreateFlatWorldScreen.DetailsList`'s header is
+/// underlined but never bold; the pack lists and game-rule categories are the
+/// only headings vanilla styles both ways.
+fn draw_plain_underlined(
+    painter: &mut Painter,
+    assets: &Assets,
+    text: &str,
+    x: i32,
+    y: i32,
+    color: u32,
+) {
+    assets.font.draw(painter, text, x, y, color, true);
+    let width = assets.font.width(text);
+    painter.fill(&assets.white, Rect::new(x - 1, y + 8, width + 1, 1), color);
+}
+
+/// `PresetFlatWorldScreen.SLOT_SPRITE` and the detail rows draw an 18x18
+/// `container/slot` frame at `origin + 1` and the item itself at
+/// `origin + 2`, 16 px square.
+fn draw_item_slot(painter: &mut Painter, assets: &Assets, origin: Rect, item: &str) {
+    if let Some(slot) = assets
+        .textures
+        .texture("textures/gui/sprites/container/slot.png")
+    {
+        painter.rect(
+            &slot,
+            Rect::new(origin.x + 1, origin.y + 1, 18, 18),
+            [0.0, 0.0, slot.width as f32, slot.height as f32],
+            WHITE,
+            Filter::Nearest,
+        );
+    }
+    let Some(texture) = item_texture(assets, item) else {
+        return;
+    };
+    // Animated sprites (water) stack their frames vertically; the item pass
+    // shows the first 16x16 frame.
+    let src_w = texture.width.min(16) as f32;
+    let src_h = texture.height.min(16) as f32;
+    painter.rect(
+        &texture,
+        Rect::new(origin.x + 2, origin.y + 2, 16, 16),
+        [0.0, 0.0, src_w, src_h],
+        WHITE,
+        Filter::Nearest,
+    );
+}
+
+/// Texture path of a `block.minecraft.*` / `item.minecraft.*` key. Blocks show
+/// their side sprite: the draw list has no 3D item pass, so the whole cube
+/// becomes the face the player sees most.
+fn item_texture(assets: &Assets, item: &str) -> Option<Arc<Texture>> {
+    let path = match item {
+        "block.minecraft.grass_block" => "textures/block/grass_block_side.png",
+        "block.minecraft.dirt" => "textures/block/dirt.png",
+        "block.minecraft.bedrock" => "textures/block/bedrock.png",
+        "block.minecraft.stone" => "textures/block/stone.png",
+        "block.minecraft.deepslate" => "textures/block/deepslate.png",
+        "block.minecraft.gravel" => "textures/block/gravel.png",
+        "block.minecraft.water" => "textures/block/water_still.png",
+        "block.minecraft.snow" => "textures/block/snow.png",
+        "block.minecraft.sandstone" => "textures/block/sandstone.png",
+        "block.minecraft.sand" => "textures/block/sand.png",
+        "block.minecraft.cobblestone" => "textures/block/cobblestone.png",
+        "item.minecraft.grass_block" => "textures/block/grass_block_side.png",
+        "item.minecraft.stone" => "textures/block/stone.png",
+        "item.minecraft.snow" => "textures/block/snow.png",
+        "item.minecraft.sand" => "textures/block/sand.png",
+        "item.minecraft.water_bucket" => "textures/item/water_bucket.png",
+        "item.minecraft.short_grass" => "textures/block/short_grass.png",
+        "item.minecraft.feather" => "textures/item/feather.png",
+        "item.minecraft.redstone" => "textures/item/redstone.png",
+        "item.minecraft.barrier" => "textures/item/barrier.png",
+        // `minecraft:air` has no icon; the empty slot frame is the whole row.
+        _ => return None,
+    };
+    assets.textures.texture(path)
+}
+
+/// `AbstractScrollArea.scrollerHeight`: `height * height / contentHeight`
+/// truncated, clamped to 32 px and leaving an 8 px tail.
+fn scrollbar_height(list_height: i32, content: i32) -> i32 {
+    let content = content.max(1);
+    let height = (list_height * list_height) / content;
+    height.clamp(32, (list_height - 8).max(32))
+}
+
+/// The 6 px `widget/scroller_background` track and its `widget/scroller`
+/// thumb, both six-pixel nine-slices with a 1 px border, placed beside the
+/// rows: `getScrollbarPosition` is exactly eight pixels right of `getRowRight`.
+fn draw_scrollbar(
+    painter: &mut Painter,
+    assets: &Assets,
+    list: Rect,
+    row_right: i32,
+    scroll: i32,
+    content: i32,
+) {
+    let max = (content - list.h).max(0);
+    if max <= 0 || list.h <= 8 {
+        return;
+    }
+    let track = Rect::new(row_right + 8, list.y, 6, list.h);
+    painter.nine_slice(
+        &assets.scroller_background,
+        track,
+        0.0,
+        0.0,
+        6,
+        32,
+        1,
+        1,
+        WHITE,
+    );
+    let thumb_h = scrollbar_height(list.h, content);
+    let travel = (list.h - thumb_h).max(0);
+    let thumb_y = track.y + scroll.clamp(0, max) * travel / max;
+    painter.nine_slice(
+        &assets.scroller,
+        Rect::new(track.x, thumb_y, 6, thumb_h),
+        0.0,
+        0.0,
+        6,
+        32,
+        1,
+        1,
+        WHITE,
+    );
+}
+
+fn scroll_by(scroll: &mut i32, direction: f32, max: i32) {
+    *scroll = (*scroll - direction.signum() as i32 * SCROLL_STEP).clamp(0, max);
+}
+
+// ---------------------------------------------------------------------------
+// Customize (Superflat / Single Biome)
+// ---------------------------------------------------------------------------
+
+const CUSTOMIZE_FLAT_HEADER: i32 = 33;
+const CUSTOMIZE_FLAT_FOOTER: i32 = 64;
+const CUSTOMIZE_BIOME_HEADER: i32 = 40;
+const CUSTOMIZE_BIOME_FOOTER: i32 = 33;
+/// `CreateFlatWorldScreen.DetailsList`: 24 px layer rows behind a 13 px header
+/// entry; `CreateBuffetWorldScreen.BiomeList`: 15 px biome rows.
+const CUSTOMIZE_LAYER_ROW: i32 = 24;
+const CUSTOMIZE_HEADER_ROW: i32 = 13;
+const CUSTOMIZE_BIOME_ROW: i32 = 15;
+const FIRST_ENTRY: i32 = 2;
+const CONTENT_PAD: i32 = 2;
+/// `AbstractSelectionList.getRowWidth`'s default: both customization lists are
+/// full-width containers whose entries are 220 px rows centred on the screen.
+const CUSTOMIZE_ROW_WIDTH: i32 = 220;
+
+fn customize_row_x(ui: Ui) -> i32 {
+    ui.width / 2 - CUSTOMIZE_ROW_WIDTH / 2
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatLayer {
+    /// `block.minecraft.*` name of the layer's block.
+    pub block: &'static str,
+    pub height: i32,
+}
+
+/// Vanilla's default superflat preset, top layer first: one grass block, two
+/// dirt blocks and the bedrock floor.
+fn default_flat_layers() -> Vec<FlatLayer> {
+    vec![
+        FlatLayer {
+            block: "block.minecraft.grass_block",
+            height: 1,
+        },
+        FlatLayer {
+            block: "block.minecraft.dirt",
+            height: 2,
+        },
+        FlatLayer {
+            block: "block.minecraft.bedrock",
+            height: 1,
+        },
+    ]
+}
+
+/// Every biome 26.3 ships, already in the order `BiomeList` shows them.
+const BIOMES: &[&str] = &[
+    "biome.minecraft.badlands",
+    "biome.minecraft.bamboo_jungle",
+    "biome.minecraft.basalt_deltas",
+    "biome.minecraft.beach",
+    "biome.minecraft.birch_forest",
+    "biome.minecraft.cherry_grove",
+    "biome.minecraft.cold_ocean",
+    "biome.minecraft.crimson_forest",
+    "biome.minecraft.dappled_forest",
+    "biome.minecraft.dark_forest",
+    "biome.minecraft.deep_cold_ocean",
+    "biome.minecraft.deep_dark",
+    "biome.minecraft.deep_frozen_ocean",
+    "biome.minecraft.deep_lukewarm_ocean",
+    "biome.minecraft.deep_ocean",
+    "biome.minecraft.desert",
+    "biome.minecraft.dripstone_caves",
+    "biome.minecraft.end_barrens",
+    "biome.minecraft.end_highlands",
+    "biome.minecraft.end_midlands",
+    "biome.minecraft.eroded_badlands",
+    "biome.minecraft.flower_forest",
+    "biome.minecraft.forest",
+    "biome.minecraft.frozen_ocean",
+    "biome.minecraft.frozen_peaks",
+    "biome.minecraft.frozen_river",
+    "biome.minecraft.grove",
+    "biome.minecraft.ice_spikes",
+    "biome.minecraft.jagged_peaks",
+    "biome.minecraft.jungle",
+    "biome.minecraft.lukewarm_ocean",
+    "biome.minecraft.lush_caves",
+    "biome.minecraft.mangrove_swamp",
+    "biome.minecraft.meadow",
+    "biome.minecraft.mushroom_fields",
+    "biome.minecraft.nether_wastes",
+    "biome.minecraft.ocean",
+    "biome.minecraft.old_growth_birch_forest",
+    "biome.minecraft.old_growth_pine_taiga",
+    "biome.minecraft.old_growth_spruce_taiga",
+    "biome.minecraft.pale_garden",
+    "biome.minecraft.plains",
+    "biome.minecraft.river",
+    "biome.minecraft.savanna",
+    "biome.minecraft.savanna_plateau",
+    "biome.minecraft.small_end_islands",
+    "biome.minecraft.snowy_beach",
+    "biome.minecraft.snowy_plains",
+    "biome.minecraft.snowy_slopes",
+    "biome.minecraft.snowy_taiga",
+    "biome.minecraft.soul_sand_valley",
+    "biome.minecraft.sparse_jungle",
+    "biome.minecraft.stony_peaks",
+    "biome.minecraft.stony_shore",
+    "biome.minecraft.sulfur_caves",
+    "biome.minecraft.sunflower_plains",
+    "biome.minecraft.swamp",
+    "biome.minecraft.taiga",
+    "biome.minecraft.the_end",
+    "biome.minecraft.the_void",
+    "biome.minecraft.warm_ocean",
+    "biome.minecraft.warped_forest",
+    "biome.minecraft.windswept_forest",
+    "biome.minecraft.windswept_gravelly_hills",
+    "biome.minecraft.windswept_hills",
+    "biome.minecraft.windswept_savanna",
+    "biome.minecraft.wooded_badlands",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomizeState {
+    /// Superflat layers, top first, like `DetailsList`'s reversed layer list.
+    pub layers: Vec<FlatLayer>,
+    pub selected_layer: Option<usize>,
+    pub layer_scroll: i32,
+    /// Index into [`BIOMES`]; vanilla starts on the generator's own biome.
+    pub biome: usize,
+    pub biome_search: String,
+    pub biome_scroll: i32,
+    /// Set while the biome list's scrollbar thumb is held, like
+    /// `AbstractScrollArea.scrolling`.
+    pub biome_scrolling: bool,
+    pub biome_drag_y: f64,
+}
+
+impl Default for CustomizeState {
+    fn default() -> Self {
+        Self {
+            layers: default_flat_layers(),
+            selected_layer: None,
+            layer_scroll: 0,
+            biome: BIOMES
+                .iter()
+                .position(|key| *key == "biome.minecraft.plains")
+                .unwrap_or(0),
+            biome_search: String::new(),
+            biome_scroll: 0,
+            biome_scrolling: false,
+            biome_drag_y: 0.0,
+        }
+    }
+}
+
+fn customize_header(kind: CustomizeKind) -> i32 {
+    match kind {
+        CustomizeKind::Flat => CUSTOMIZE_FLAT_HEADER,
+        CustomizeKind::SingleBiome => CUSTOMIZE_BIOME_HEADER,
+    }
+}
+
+fn customize_footer(kind: CustomizeKind) -> i32 {
+    match kind {
+        CustomizeKind::Flat => CUSTOMIZE_FLAT_FOOTER,
+        CustomizeKind::SingleBiome => CUSTOMIZE_BIOME_FOOTER,
+    }
+}
+
+pub fn customize_list_rect(ui: Ui, kind: CustomizeKind) -> Rect {
+    let top = customize_header(kind);
+    Rect::new(
+        0,
+        top,
+        ui.width,
+        (ui.height - customize_footer(kind) - top).max(0),
+    )
+}
+
+fn layer_row_top(ui: Ui, index: usize, scroll: i32) -> i32 {
+    customize_list_rect(ui, CustomizeKind::Flat).y
+        + FIRST_ENTRY
+        + CUSTOMIZE_HEADER_ROW
+        + index as i32 * CUSTOMIZE_LAYER_ROW
+        - scroll
+}
+
+fn max_layer_scroll(ui: Ui, state: &CustomizeState) -> i32 {
+    let content = FIRST_ENTRY + CUSTOMIZE_HEADER_ROW + state.layers.len() as i32 * CUSTOMIZE_LAYER_ROW;
+    (content - customize_list_rect(ui, CustomizeKind::Flat).h).max(0)
+}
+
+fn layer_at(ui: Ui, state: &CustomizeState, mouse: (i32, i32)) -> Option<usize> {
+    let list = customize_list_rect(ui, CustomizeKind::Flat);
+    let row_x = customize_row_x(ui);
+    if !list.contains(mouse.0, mouse.1)
+        || mouse.0 < row_x
+        || mouse.0 >= row_x + CUSTOMIZE_ROW_WIDTH
+    {
+        return None;
+    }
+    for index in 0..state.layers.len() {
+        let top = layer_row_top(ui, index, state.layer_scroll);
+        if mouse.1 >= top && mouse.1 < top + CUSTOMIZE_LAYER_ROW {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn biome_row_top(ui: Ui, index: usize, scroll: i32) -> i32 {
+    customize_list_rect(ui, CustomizeKind::SingleBiome).y
+        + FIRST_ENTRY
+        + index as i32 * CUSTOMIZE_BIOME_ROW
+        - scroll
+}
+
+/// The biome rows whose localized name contains the search text, in the same
+/// order `BiomeList.filterEntries` sorts them.
+fn filtered_biomes(assets: &Assets, state: &CustomizeState) -> Vec<usize> {
+    let query = state.biome_search.trim().to_lowercase();
+    BIOMES
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| query.is_empty() || assets.text(key).to_lowercase().contains(&query))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn max_biome_scroll(ui: Ui, assets: &Assets, state: &CustomizeState) -> i32 {
+    let content = FIRST_ENTRY + filtered_biomes(assets, state).len() as i32 * CUSTOMIZE_BIOME_ROW;
+    (content - customize_list_rect(ui, CustomizeKind::SingleBiome).h).max(0)
+}
+
+/// `ObjectSelectionList.setSelected` scrolls the freshly selected entry just
+/// far enough into view (`scrollToEntry`), so the editor opens with Plains —
+/// the generator's own biome, forty rows down — on screen.
+pub fn initial_biome_scroll(ui: Ui) -> i32 {
+    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
+    let index = BIOMES
+        .iter()
+        .position(|key| *key == "biome.minecraft.plains")
+        .unwrap_or(0) as i32;
+    let entry_y = list.y + FIRST_ENTRY + index * CUSTOMIZE_BIOME_ROW;
+    // `scrollToEntry`: the space left under the entry, two pixels of padding
+    // included, is what the list scrolls by.
+    let below = (list.y + list.h) - entry_y - CUSTOMIZE_BIOME_ROW - FIRST_ENTRY;
+    let content = FIRST_ENTRY + BIOMES.len() as i32 * CUSTOMIZE_BIOME_ROW;
+    if below < 0 {
+        (-below).clamp(0, (content - list.h).max(0))
+    } else {
+        0
+    }
+}
+
+/// `getScrollbarPosition` for the biome list: eight pixels right of the 220 px
+/// rows, not at the edge of the full-width container.
+fn biome_scrollbar_rect(assets: &Assets, ui: Ui, state: &CustomizeState) -> Option<Rect> {
+    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
+    (max_biome_scroll(ui, assets, state) > 0)
+        .then(|| Rect::new(customize_row_x(ui) + CUSTOMIZE_ROW_WIDTH + 8, list.y, 6, list.h))
+}
+
+pub fn biome_scrollbar_at(
+    assets: &Assets,
+    ui: Ui,
+    state: &CustomizeState,
+    mouse: (i32, i32),
+) -> bool {
+    biome_scrollbar_rect(assets, ui, state).is_some_and(|bar| {
+        mouse.0 >= bar.x && mouse.0 <= bar.x + bar.w && mouse.1 >= bar.y && mouse.1 < bar.y + bar.h
+    })
+}
+
+/// `AbstractScrollArea.mouseDragged` for the biome list: a drag above or below
+/// the list jumps to the ends, and inside it the scroll follows the pointer
+/// scaled by how much content a pixel of track covers.
+pub fn drag_biome(assets: &Assets, ui: Ui, state: &mut CustomizeState, mouse_y: f64) {
+    if !state.biome_scrolling {
+        return;
+    }
+    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
+    let max = max_biome_scroll(ui, assets, state);
+    if max == 0 {
+        state.biome_scrolling = false;
+        return;
+    }
+    if mouse_y < list.y as f64 {
+        state.biome_scroll = 0;
+    } else if mouse_y > (list.y + list.h) as f64 {
+        state.biome_scroll = max;
+    } else {
+        let content = FIRST_ENTRY + filtered_biomes(assets, state).len() as i32 * CUSTOMIZE_BIOME_ROW;
+        let thumb = scrollbar_height(list.h, content);
+        let travel = (list.h - thumb).max(1) as f64;
+        let scale = (max as f64 / travel).max(1.0);
+        let next = state.biome_scroll as f64 + (mouse_y - state.biome_drag_y) * scale;
+        state.biome_scroll = next.clamp(0.0, max as f64) as i32;
+    }
+    state.biome_drag_y = mouse_y;
+}
+
+fn biome_at(assets: &Assets, ui: Ui, state: &CustomizeState, mouse: (i32, i32)) -> Option<usize> {
+    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
+    let row_x = customize_row_x(ui);
+    if !list.contains(mouse.0, mouse.1)
+        || mouse.0 < row_x
+        || mouse.0 >= row_x + CUSTOMIZE_ROW_WIDTH
+    {
+        return None;
+    }
+    filtered_biomes(assets, state)
+        .into_iter()
+        .enumerate()
+        .find_map(|(row, biome)| {
+            let top = biome_row_top(ui, row, state.biome_scroll);
+            (mouse.1 >= top && mouse.1 < top + CUSTOMIZE_BIOME_ROW).then_some(biome)
+        })
+}
+
+pub fn customize_widgets(
+    assets: &Assets,
+    ui: Ui,
+    kind: CustomizeKind,
+    state: &CustomizeState,
+) -> Widgets {
+    let (left, right) = sub_buttons(ui);
+    let mut widgets = Widgets::new();
+    match kind {
+        CustomizeKind::Flat => {
+            // `CreateFlatWorldScreen.init`: a vertical footer (4 px spacing)
+            // holding a Remove Layer | Presets row and a Done | Cancel row.
+            let top = ui.height - CUSTOMIZE_FLAT_FOOTER + 10;
+            let remove = Rect::new(left, top, SUB_BUTTON_WIDTH, BUTTON_HEIGHT);
+            if state.selected_layer.is_some() {
+                widgets.button(
+                    remove,
+                    assets.text("createWorld.customize.flat.removeLayer"),
+                    CUSTOMIZE_REMOVE_LAYER_ID,
+                );
+            } else {
+                widgets.disabled_button(
+                    remove,
+                    assets.text("createWorld.customize.flat.removeLayer"),
+                    CUSTOMIZE_REMOVE_LAYER_ID,
+                );
+            }
+            widgets.button(
+                Rect::new(right, top, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+                assets.text("createWorld.customize.presets"),
+                CUSTOMIZE_PRESETS_ID,
+            );
+            widgets.button(
+                Rect::new(left, top + 24, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+                assets.text("gui.done"),
+                CUSTOMIZE_DONE_ID,
+            );
+            widgets.button(
+                Rect::new(right, top + 24, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+                assets.text("gui.cancel"),
+                CUSTOMIZE_CANCEL_ID,
+            );
+        }
+        CustomizeKind::SingleBiome => {
+            // `CreateBuffetWorldScreen`: the 200x15 search box sits under the
+            // title in the header, the list fills the contents. Both are one
+            // pixel down and left of the header's fractional centring.
+            widgets.text_field(
+                Rect::new(ui.width / 2 - 101, 19, 200, 15),
+                CUSTOMIZE_BIOME_SEARCH_ID,
+            );
+            let y = sub_footer_y(ui);
+            widgets.button(
+                Rect::new(left, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+                assets.text("gui.done"),
+                CUSTOMIZE_DONE_ID,
+            );
+            widgets.button(
+                Rect::new(right, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+                assets.text("gui.cancel"),
+                CUSTOMIZE_CANCEL_ID,
+            );
+        }
+    }
+    widgets
+}
+
+fn height_label(assets: &Assets, state: &CustomizeState, index: usize) -> String {
+    let layer = &state.layers[index];
+    let key = if index == 0 {
+        "createWorld.customize.flat.layer.top"
+    } else if index + 1 == state.layers.len() {
+        "createWorld.customize.flat.layer.bottom"
+    } else {
+        "createWorld.customize.flat.layer"
+    };
+    assets.text(key).replace("%s", &layer.height.to_string())
+}
+
+fn draw_flat_details(
+    painter: &mut Painter,
+    assets: &Assets,
+    ui: Ui,
+    state: &CustomizeState,
+    mouse: (i32, i32),
+) {
+    let list = customize_list_rect(ui, CustomizeKind::Flat);
+    let row_x = customize_row_x(ui);
+    let content_x = row_x + CONTENT_PAD;
+    let content_right = row_x + CUSTOMIZE_ROW_WIDTH - CONTENT_PAD;
+    painter.push_clip(list);
+    // The 13 px header entry scrolls with the rows: `Layer Material` left,
+    // `Height` right, both inside the 220 px row rather than at the screen
+    // edges (`getContentX` / `getContentRight`).
+    let header_y = list.y + FIRST_ENTRY + CONTENT_PAD - state.layer_scroll;
+    draw_plain_underlined(
+        painter,
+        assets,
+        &assets.text("createWorld.customize.flat.tile"),
+        content_x,
+        header_y,
+        WHITE,
+    );
+    let height = assets.text("createWorld.customize.flat.height");
+    let width = assets.font.width(&height);
+    draw_plain_underlined(
+        painter,
+        assets,
+        &height,
+        content_right - width,
+        header_y,
+        WHITE,
+    );
+
+    for index in 0..state.layers.len() {
+        let top = layer_row_top(ui, index, state.layer_scroll);
+        if top + CUSTOMIZE_LAYER_ROW < list.y || top > list.y + list.h {
+            continue;
+        }
+        let content_y = top + CONTENT_PAD;
+        if state.selected_layer == Some(index) {
+            painter.fill(
+                &assets.white,
+                Rect::new(row_x, top, CUSTOMIZE_ROW_WIDTH, CUSTOMIZE_LAYER_ROW),
+                0xFF80_8080,
+            );
+            painter.fill(
+                &assets.white,
+                Rect::new(
+                    row_x + 1,
+                    top + 1,
+                    CUSTOMIZE_ROW_WIDTH - 2,
+                    CUSTOMIZE_LAYER_ROW - 2,
+                ),
+                0xFF00_0000,
+            );
+        } else if mouse.0 >= row_x
+            && mouse.0 < row_x + CUSTOMIZE_ROW_WIDTH
+            && mouse.1 >= top
+            && mouse.1 < top + CUSTOMIZE_LAYER_ROW
+        {
+            painter.fill(
+                &assets.white,
+                Rect::new(row_x, top, CUSTOMIZE_ROW_WIDTH, CUSTOMIZE_LAYER_ROW),
+                0x18FF_FFFF,
+            );
+        }
+        draw_item_slot(
+            painter,
+            assets,
+            Rect::new(content_x, content_y, 18, 18),
+            state.layers[index].block,
+        );
+        // `getContentYMiddle() - 4`: the 9 px text row centred in the 20 px
+        // entry content.
+        let text_y = top + CONTENT_PAD + (CUSTOMIZE_LAYER_ROW - 4) / 2 - 4;
+        assets.font.draw(
+            painter,
+            &assets.text(state.layers[index].block),
+            content_x + 23,
+            text_y,
+            WHITE,
+            true,
+        );
+        let label = height_label(assets, state, index);
+        assets.font.draw(
+            painter,
+            &label,
+            content_right - assets.font.width(&label),
+            text_y,
+            WHITE,
+            true,
+        );
+    }
+    painter.pop_clip();
+    let max = max_layer_scroll(ui, state);
+    draw_scrollbar(
+        painter,
+        assets,
+        list,
+        row_x + CUSTOMIZE_ROW_WIDTH,
+        state.layer_scroll,
+        max + list.h,
+    );
+}
+
+fn draw_biome_list(
+    painter: &mut Painter,
+    assets: &Assets,
+    ui: Ui,
+    state: &CustomizeState,
+    mouse: (i32, i32),
+) {
+    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
+    let row_x = customize_row_x(ui);
+    let content_x = row_x + CONTENT_PAD;
+    painter.push_clip(list);
+    for (row, biome) in filtered_biomes(assets, state).into_iter().enumerate() {
+        let top = biome_row_top(ui, row, state.biome_scroll);
+        if top + CUSTOMIZE_BIOME_ROW < list.y || top > list.y + list.h {
+            continue;
+        }
+        if state.biome == biome {
+            painter.fill(
+                &assets.white,
+                Rect::new(row_x, top, CUSTOMIZE_ROW_WIDTH, CUSTOMIZE_BIOME_ROW),
+                0xFF80_8080,
+            );
+            painter.fill(
+                &assets.white,
+                Rect::new(
+                    row_x + 1,
+                    top + 1,
+                    CUSTOMIZE_ROW_WIDTH - 2,
+                    CUSTOMIZE_BIOME_ROW - 2,
+                ),
+                0xFF00_0000,
+            );
+        } else if mouse.0 >= row_x
+            && mouse.0 < row_x + CUSTOMIZE_ROW_WIDTH
+            && mouse.1 >= top
+            && mouse.1 < top + CUSTOMIZE_BIOME_ROW
+        {
+            painter.fill(
+                &assets.white,
+                Rect::new(row_x, top, CUSTOMIZE_ROW_WIDTH, CUSTOMIZE_BIOME_ROW),
+                0x18FF_FFFF,
+            );
+        }
+        assets.font.draw(
+            painter,
+            &assets.text(BIOMES[biome]),
+            content_x + 5,
+            top + CONTENT_PAD + 2,
+            WHITE,
+            true,
+        );
+    }
+    painter.pop_clip();
+    let max = max_biome_scroll(ui, assets, state);
+    draw_scrollbar(
+        painter,
+        assets,
+        list,
+        row_x + CUSTOMIZE_ROW_WIDTH,
+        state.biome_scroll,
+        max + list.h,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_customize(
+    frame: &mut Frame,
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    kind: CustomizeKind,
+    state: &CustomizeState,
+    panorama: &Panorama,
+    fov_degrees: f32,
+    blur: i32,
+    background: Option<&Arc<PanoramaFaces>>,
+    focused: Option<u32>,
+) {
+    let mut painter = Painter::new(frame);
+    menu::draw_background(
+        &mut painter,
+        assets,
+        ui,
+        panorama,
+        fov_degrees,
+        background,
+        blur,
+    );
+    let list = customize_list_rect(ui, kind);
+    match kind {
+        CustomizeKind::Flat => {
+            assets.font.draw_centered(
+                &mut painter,
+                &assets.text("createWorld.customize.flat.title"),
+                ui.width / 2,
+                SUB_TITLE_Y,
+                WHITE,
+                true,
+            );
+            menu::draw_list_chrome(&mut painter, assets, ui, list.y, list.y + list.h);
+            draw_flat_details(&mut painter, assets, ui, state, mouse);
+        }
+        CustomizeKind::SingleBiome => {
+            // The 40 px header centres its 27 px stack, which the capture puts
+            // one pixel below and left of a plain integer centre.
+            assets.font.draw_centered(
+                &mut painter,
+                &assets.text("createWorld.customize.buffet.title"),
+                ui.width / 2 - 1,
+                7,
+                WHITE,
+                true,
+            );
+            let hint = assets.text("createWorld.customize.buffet.search");
+            draw_text_field(
+                &mut painter,
+                assets,
+                Rect::new(ui.width / 2 - 101, 19, 200, 15),
+                &state.biome_search,
+                Some(&hint),
+                menu::SEARCH_HINT,
+                true,
+                focused == Some(CUSTOMIZE_BIOME_SEARCH_ID),
+                state.biome_search.chars().count(),
+            );
+            menu::draw_list_chrome(&mut painter, assets, ui, list.y, list.y + list.h);
+            draw_biome_list(&mut painter, assets, ui, state, mouse);
+        }
+    }
+    customize_widgets(assets, ui, kind, state).render(&mut painter, assets, mouse, focused);
+}
+
+pub fn click_customize(
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    kind: CustomizeKind,
+    state: &mut CustomizeState,
+    focus: &mut Option<u32>,
+) -> Action {
+    if let Some(Hit::Click(id)) = customize_widgets(assets, ui, kind, state).hit(mouse) {
+        *focus = Some(id);
+        return match id {
+            CUSTOMIZE_REMOVE_LAYER_ID => {
+                let selected = state
+                    .selected_layer
+                    .take()
+                    .filter(|index| *index < state.layers.len());
+                if let Some(index) = selected {
+                    state.layers.remove(index);
+                    state.layer_scroll = state
+                        .layer_scroll
+                        .clamp(0, max_layer_scroll(ui, state));
+                }
+                Action::None
+            }
+            CUSTOMIZE_PRESETS_ID => Action::Push(ScreenId::Presets),
+            CUSTOMIZE_DONE_ID | CUSTOMIZE_CANCEL_ID => Action::Pop,
+            _ => Action::None,
+        };
+    }
+    match kind {
+        CustomizeKind::Flat => {
+            if let Some(index) = layer_at(ui, state, mouse) {
+                state.selected_layer = Some(index);
+                *focus = None;
+            }
+        }
+        CustomizeKind::SingleBiome => {
+            // A press on the 6 px track starts a thumb drag; the list takes the
+            // focus so its selection border turns white, like the Language
+            // list's.
+            if biome_scrollbar_at(assets, ui, state, mouse) {
+                *focus = None;
+                state.biome_scrolling = true;
+                state.biome_drag_y = mouse.1 as f64;
+                return Action::None;
+            }
+            if let Some(biome) = biome_at(assets, ui, state, mouse) {
+                state.biome = biome;
+                *focus = None;
+            } else if *focus == Some(CUSTOMIZE_BIOME_SEARCH_ID) {
+                *focus = None;
+            }
+        }
+    }
+    Action::None
+}
+
+pub fn scroll_customize(
+    assets: &Assets,
+    ui: Ui,
+    kind: CustomizeKind,
+    state: &mut CustomizeState,
+    direction: f32,
+) -> bool {
+    match kind {
+        CustomizeKind::Flat => {
+            let max = max_layer_scroll(ui, state);
+            scroll_by(&mut state.layer_scroll, direction, max);
+        }
+        CustomizeKind::SingleBiome => {
+            let max = max_biome_scroll(ui, assets, state);
+            scroll_by(&mut state.biome_scroll, direction, max);
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Superflat presets (`PresetFlatWorldScreen`)
+// ---------------------------------------------------------------------------
+
+pub const PRESETS_USE_ID: u32 = 605;
+pub const PRESETS_CANCEL_ID: u32 = 606;
+
+/// `PresetFlatWorldScreen`: title at 8, the share label at `(51, 30)`, a
+/// `width - 100` wide export box at `(50, 40)`, the list label at `(51, 68)`,
+/// the preset list from 80 to `height - 37` and the 150 px pair at
+/// `height - 28`. The list is a `PresetsList` (24 px, 220 px rows).
+const PRESETS_TITLE_Y: i32 = 8;
+const PRESETS_EXPORT: Rect = Rect::new(50, 40, 0, 20);
+const PRESETS_LIST_TOP: i32 = 80;
+const PRESETS_LIST_BOTTOM_GAP: i32 = 37;
+const PRESETS_ROW: i32 = 24;
+/// `ChatFormatting.GRAY` (`-6250336`).
+const PRESETS_GREY: u32 = 0xFFA0_A0A0;
+
+pub struct FlatPreset {
+    /// `flat_world_preset.minecraft.*` name key.
+    pub key: &'static str,
+    /// The preset file's `display` item, drawn in the row's slot.
+    pub display: &'static str,
+
+    /// `biome.minecraft.*` the preset fixes the generator to.
+    pub biome: &'static str,
+    /// Bottom layer first, exactly like the datapack JSON the preset comes
+    /// from. `CustomizeState.layers` stores the same list top-first.
+    pub layers: &'static [(&'static str, i32)],
+}
+
+/// The entries of `minecraft:flat_level_generator_preset/visible`, in tag
+/// order, transcribed from the 26.3 client's own preset files.
+pub const FLAT_PRESETS: [FlatPreset; 9] = [
+    FlatPreset {
+        key: "flat_world_preset.minecraft.classic_flat",
+        display: "item.minecraft.grass_block",
+        biome: "biome.minecraft.plains",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.dirt", 2),
+            ("block.minecraft.grass_block", 1),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.tunnelers_dream",
+        display: "item.minecraft.stone",
+        biome: "biome.minecraft.windswept_hills",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.stone", 230),
+            ("block.minecraft.dirt", 5),
+            ("block.minecraft.grass_block", 1),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.water_world",
+        display: "item.minecraft.water_bucket",
+        biome: "biome.minecraft.deep_ocean",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.deepslate", 64),
+            ("block.minecraft.stone", 5),
+            ("block.minecraft.dirt", 5),
+            ("block.minecraft.gravel", 5),
+            ("block.minecraft.water", 90),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.overworld",
+        display: "item.minecraft.short_grass",
+        biome: "biome.minecraft.plains",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.stone", 59),
+            ("block.minecraft.dirt", 3),
+            ("block.minecraft.grass_block", 1),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.snowy_kingdom",
+        display: "item.minecraft.snow",
+        biome: "biome.minecraft.snowy_plains",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.stone", 59),
+            ("block.minecraft.dirt", 3),
+            ("block.minecraft.grass_block", 1),
+            ("block.minecraft.snow", 1),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.bottomless_pit",
+        display: "item.minecraft.feather",
+        biome: "biome.minecraft.plains",
+        layers: &[
+            ("block.minecraft.cobblestone", 2),
+            ("block.minecraft.dirt", 3),
+            ("block.minecraft.grass_block", 1),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.desert",
+        display: "item.minecraft.sand",
+        biome: "biome.minecraft.desert",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.stone", 3),
+            ("block.minecraft.sandstone", 52),
+            ("block.minecraft.sand", 8),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.redstone_ready",
+        display: "item.minecraft.redstone",
+        biome: "biome.minecraft.desert",
+        layers: &[
+            ("block.minecraft.bedrock", 1),
+            ("block.minecraft.stone", 3),
+            ("block.minecraft.sandstone", 116),
+        ],
+    },
+    FlatPreset {
+        key: "flat_world_preset.minecraft.the_void",
+        display: "item.minecraft.barrier",
+        biome: "biome.minecraft.the_void",
+        layers: &[("block.minecraft.air", 1)],
+    },
+];
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresetsState {
+    pub selected: Option<usize>,
+    pub scroll: i32,
+    /// `AbstractSelectionList.isFocused`: the selected row's border is white
+    /// while the list owns the focus, grey once the export box is clicked.
+    pub list_focused: bool,
+    /// The text in the export box: the selected preset in the game's flat-world
+    /// string format (`height*block,...;biome`).
+    pub export: String,
+}
+
+pub fn presets_list_rect(ui: Ui) -> Rect {
+    Rect::new(
+        0,
+        PRESETS_LIST_TOP,
+        ui.width,
+        (ui.height - PRESETS_LIST_BOTTOM_GAP - PRESETS_LIST_TOP).max(0),
+    )
+}
+
+fn preset_row_top(ui: Ui, index: usize, scroll: i32) -> i32 {
+    presets_list_rect(ui).y + FIRST_ENTRY + index as i32 * PRESETS_ROW - scroll
+}
+
+fn max_presets_scroll(ui: Ui) -> i32 {
+    let content = FIRST_ENTRY + FLAT_PRESETS.len() as i32 * PRESETS_ROW;
+    (content - presets_list_rect(ui).h).max(0)
+}
+
+fn preset_at(ui: Ui, state: &PresetsState, mouse: (i32, i32)) -> Option<usize> {
+    let list = presets_list_rect(ui);
+    let row_x = customize_row_x(ui);
+    if !list.contains(mouse.0, mouse.1)
+        || mouse.0 < row_x
+        || mouse.0 >= row_x + CUSTOMIZE_ROW_WIDTH
+    {
+        return None;
+    }
+    (0..FLAT_PRESETS.len()).find(|index| {
+        let top = preset_row_top(ui, *index, state.scroll);
+        mouse.1 >= top && mouse.1 < top + PRESETS_ROW
+    })
+}
+
+/// `PresetFlatWorldScreen.save`: the layers bottom-first, `*height` only when
+/// the height is above one, then `;biome`.
+fn flat_string<'a>(layers: impl Iterator<Item = (&'a str, i32)>, biome: &str) -> String {
+    let layers = layers
+        .map(|(block, height)| {
+            let id = block.trim_start_matches("block.minecraft.");
+            // `FlatLayerInfo.toString`: the count comes first, so the default
+            // preset reads `2*minecraft:dirt`.
+            if height > 1 {
+                format!("{height}*minecraft:{id}")
+            } else {
+                format!("minecraft:{id}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let biome = biome.trim_start_matches("biome.minecraft.");
+    format!("{layers};minecraft:{biome}")
+}
+
+fn preset_export(preset: &FlatPreset) -> String {
+    flat_string(preset.layers.iter().copied(), preset.biome)
+}
+
+/// The export box's initial value: the editor's current settings, which is
+/// what `PresetFlatWorldScreen.init` puts there.
+pub fn customize_export(state: &CustomizeState) -> String {
+    flat_string(
+        state.layers.iter().rev().map(|layer| (layer.block, layer.height)),
+        BIOMES[state.biome],
+    )
+}
+
+pub fn apply_preset(state: &mut CustomizeState, index: usize) {
+    let Some(preset) = FLAT_PRESETS.get(index) else {
+        return;
+    };
+    state.layers = preset
+        .layers
+        .iter()
+        .rev()
+        .map(|(block, height)| FlatLayer {
+            block,
+            height: *height,
+        })
+        .collect();
+    if let Some(biome) = BIOMES.iter().position(|key| *key == preset.biome) {
+        state.biome = biome;
+    }
+    state.selected_layer = None;
+    state.layer_scroll = 0;
+}
+
+pub fn presets_widgets(assets: &Assets, ui: Ui, state: &PresetsState) -> Widgets {
+    let center = ui.width / 2;
+    let mut widgets = Widgets::new();
+    // `updateButtonValidity`: Use Preset needs a selected row, or more than
+    // one character in the export box.
+    let use_preset = Rect::new(center - 155, ui.height - 28, SUB_BUTTON_WIDTH, BUTTON_HEIGHT);
+    if state.selected.is_some() || state.export.chars().count() > 1 {
+        widgets.button(
+            use_preset,
+            assets.text("createWorld.customize.presets.select"),
+            PRESETS_USE_ID,
+        );
+    } else {
+        widgets.disabled_button(
+            use_preset,
+            assets.text("createWorld.customize.presets.select"),
+            PRESETS_USE_ID,
+        );
+    }
+    widgets.button(
+        Rect::new(center + 5, ui.height - 28, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("gui.cancel"),
+        PRESETS_CANCEL_ID,
+    );
+    widgets
+}
+
+fn draw_preset_list(painter: &mut Painter, assets: &Assets, ui: Ui, state: &PresetsState) {
+    let list = presets_list_rect(ui);
+    let row_x = customize_row_x(ui);
+    let content_x = row_x + CONTENT_PAD;
+    painter.push_clip(list);
+    for (index, preset) in FLAT_PRESETS.iter().enumerate() {
+        let top = preset_row_top(ui, index, state.scroll);
+        if top + PRESETS_ROW < list.y || top > list.y + list.h {
+            continue;
+        }
+        // `extractSelection`: a one-pixel border in the selection colour around
+        // black. `ObjectSelectionList.extractItem` passes white while the list
+        // is focused and 0xFF808080 otherwise; there is no row hover wash.
+        if state.selected == Some(index) {
+            let border = if state.list_focused {
+                0xFFFF_FFFF
+            } else {
+                0xFF80_8080
+            };
+            painter.fill(
+                &assets.white,
+                Rect::new(row_x, top, CUSTOMIZE_ROW_WIDTH, PRESETS_ROW),
+                border,
+            );
+            painter.fill(
+                &assets.white,
+                Rect::new(row_x + 1, top + 1, CUSTOMIZE_ROW_WIDTH - 2, PRESETS_ROW - 2),
+                0xFF00_0000,
+            );
+        }
+        // `blitSlot(getContentX(), getContentY())`, then the name 18 + 5 px to
+        // the slot's right and 6 px down the 24 px row.
+        draw_item_slot(
+            painter,
+            assets,
+            Rect::new(content_x, top + CONTENT_PAD, 18, 18),
+            preset.display,
+        );
+        assets.font.draw(
+            painter,
+            &assets.text(preset.key),
+            content_x + 23,
+            top + CONTENT_PAD + 6,
+            WHITE,
+            true,
+        );
+    }
+    painter.pop_clip();
+    let max = max_presets_scroll(ui);
+    draw_scrollbar(
+        painter,
+        assets,
+        list,
+        row_x + CUSTOMIZE_ROW_WIDTH,
+        state.scroll,
+        max + list.h,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_presets(
+    frame: &mut Frame,
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &PresetsState,
+    panorama: &Panorama,
+    fov_degrees: f32,
+    blur: i32,
+    background: Option<&Arc<PanoramaFaces>>,
+    focused: Option<u32>,
+) {
+    let mut painter = Painter::new(frame);
+    menu::draw_background(
+        &mut painter,
+        assets,
+        ui,
+        panorama,
+        fov_degrees,
+        background,
+        blur,
+    );
+    assets.font.draw_centered(
+        &mut painter,
+        &assets.text("createWorld.customize.presets.title"),
+        ui.width / 2,
+        PRESETS_TITLE_Y,
+        WHITE,
+        true,
+    );
+    assets.font.draw(
+        &mut painter,
+        &assets.text("createWorld.customize.presets.share"),
+        51,
+        30,
+        PRESETS_GREY,
+        true,
+    );
+    draw_text_field(
+        &mut painter,
+        assets,
+        Rect::new(
+            PRESETS_EXPORT.x,
+            PRESETS_EXPORT.y,
+            (ui.width - 100).max(20),
+            PRESETS_EXPORT.h,
+        ),
+        &state.export,
+        None,
+        HINT,
+        false,
+        false,
+        state.export.chars().count(),
+    );
+    assets.font.draw(
+        &mut painter,
+        &assets.text("createWorld.customize.presets.list"),
+        51,
+        68,
+        PRESETS_GREY,
+        true,
+    );
+    // `ObjectSelectionList` draws its section wash and the two section lines
+    // just outside the list's bounds, like every other list page.
+    let list = presets_list_rect(ui);
+    menu::draw_list_chrome(&mut painter, assets, ui, list.y, list.y + list.h);
+    draw_preset_list(&mut painter, assets, ui, state);
+    presets_widgets(assets, ui, state).render(&mut painter, assets, mouse, focused);
+}
+
+pub fn click_presets(
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &mut PresetsState,
+    customize: &mut CustomizeState,
+    focus: &mut Option<u32>,
+) -> Action {
+    if let Some(Hit::Click(id)) = presets_widgets(assets, ui, state).hit(mouse) {
+        *focus = Some(id);
+        return match id {
+            PRESETS_USE_ID => {
+                if let Some(index) = state.selected {
+                    apply_preset(customize, index);
+                }
+                Action::Pop
+            }
+            PRESETS_CANCEL_ID => Action::Pop,
+            _ => Action::None,
+        };
+    }
+    if let Some(index) = preset_at(ui, state, mouse) {
+        state.selected = Some(index);
+        state.export = preset_export(&FLAT_PRESETS[index]);
+        state.list_focused = true;
+        *focus = None;
+    } else {
+        // The export box is a text field too: pressing it takes the selection
+        // highlight away from the list, which leaves its border grey.
+        let export = Rect::new(
+            PRESETS_EXPORT.x,
+            PRESETS_EXPORT.y,
+            (ui.width - 100).max(20),
+            PRESETS_EXPORT.h,
+        );
+        if export.contains(mouse.0, mouse.1) {
+            state.list_focused = false;
+        }
+        *focus = None;
+    }
+    Action::None
+}
+
+pub fn scroll_presets(ui: Ui, state: &mut PresetsState, direction: f32) -> bool {
+    let max = max_presets_scroll(ui);
+    scroll_by(&mut state.scroll, direction, max);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Game Rules (`WorldCreationGameRulesScreen`)
+// ---------------------------------------------------------------------------
+
+const RULES_HEADER: i32 = 36;
+const RULES_FOOTER: i32 = 33;
+const RULE_ROW: i32 = 24;
+/// `AbstractSelectionList.getRowWidth`'s default: `ContainerObjectSelectionList`
+/// does not override it, so the rule rows are 220 px centred, not full width.
+const RULES_ROW_WIDTH: i32 = 220;
+
+fn rule_row_x(ui: Ui) -> i32 {
+    ui.width / 2 - RULES_ROW_WIDTH / 2
+}
+
+/// `gamerule.category.*`, in the order the screen groups them.
+pub const GAME_RULE_CATEGORIES: [&str; 7] = [
+    "gamerule.category.player",
+    "gamerule.category.mobs",
+    "gamerule.category.spawning",
+    "gamerule.category.drops",
+    "gamerule.category.updates",
+    "gamerule.category.chat",
+    "gamerule.category.misc",
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct GameRuleDef {
+    pub category: usize,
+    /// `gamerule.*` label key; the description is the same key plus
+    /// `.description`.
+    pub key: &'static str,
+    pub default: bool,
+}
+
+/// The boolean rules 26.3 ships, with their defaults. The numeric rules
+/// (`randomTickSpeed`, `spawnRadius`, ...) need an `EditBox` per row and are
+/// not part of this pass.
+pub const GAME_RULES: [GameRuleDef; 19] = [
+    GameRuleDef {
+        category: 0,
+        key: "gamerule.doImmediateRespawn",
+        default: false,
+    },
+    GameRuleDef {
+        category: 0,
+        key: "gamerule.keepInventory",
+        default: false,
+    },
+    GameRuleDef {
+        category: 0,
+        key: "gamerule.naturalRegeneration",
+        default: true,
+    },
+    GameRuleDef {
+        category: 0,
+        key: "gamerule.showDeathMessages",
+        default: true,
+    },
+    GameRuleDef {
+        category: 1,
+        key: "gamerule.doMobLoot",
+        default: true,
+    },
+    GameRuleDef {
+        category: 1,
+        key: "gamerule.doMobSpawning",
+        default: true,
+    },
+    GameRuleDef {
+        category: 1,
+        key: "gamerule.forgiveDeadPlayers",
+        default: true,
+    },
+    GameRuleDef {
+        category: 1,
+        key: "gamerule.mobGriefing",
+        default: true,
+    },
+    GameRuleDef {
+        category: 2,
+        key: "gamerule.doPatrolSpawning",
+        default: true,
+    },
+    GameRuleDef {
+        category: 2,
+        key: "gamerule.doTraderSpawning",
+        default: true,
+    },
+    GameRuleDef {
+        category: 2,
+        key: "gamerule.doWardenSpawning",
+        default: true,
+    },
+    GameRuleDef {
+        category: 3,
+        key: "gamerule.doEntityDrops",
+        default: true,
+    },
+    GameRuleDef {
+        category: 3,
+        key: "gamerule.doTileDrops",
+        default: true,
+    },
+    GameRuleDef {
+        category: 4,
+        key: "gamerule.doDaylightCycle",
+        default: true,
+    },
+    GameRuleDef {
+        category: 4,
+        key: "gamerule.doFireTick",
+        default: true,
+    },
+    GameRuleDef {
+        category: 4,
+        key: "gamerule.doWeatherCycle",
+        default: true,
+    },
+    GameRuleDef {
+        category: 5,
+        key: "gamerule.announceAdvancements",
+        default: true,
+    },
+    GameRuleDef {
+        category: 5,
+        key: "gamerule.commandBlockOutput",
+        default: true,
+    },
+    GameRuleDef {
+        category: 6,
+        key: "gamerule.pvp",
+        default: true,
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameRulesState {
+    /// One value per [`GAME_RULES`] entry, in that order.
+    pub values: Vec<bool>,
+    pub search: String,
+    pub scroll: i32,
+}
+
+impl Default for GameRulesState {
+    fn default() -> Self {
+        Self {
+            values: GAME_RULES.iter().map(|rule| rule.default).collect(),
+            search: String::new(),
+            scroll: 0,
+        }
+    }
+}
+
+fn game_rule_description_key(rule: &GameRuleDef) -> String {
+    format!("{}.description", rule.key)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameRuleRow {
+    Category(usize),
+    Rule(usize),
+}
+
+/// `RuleList.populateChildren`: categories in label order, their rules sorted
+/// by label, both filtered by `gui.game_rule.search` matching the category,
+/// the rule label or its description.
+fn visible_game_rule_rows(assets: &Assets, state: &GameRulesState) -> Vec<GameRuleRow> {
+    let query = state.search.trim().to_lowercase();
+    let mut rows = Vec::new();
+    for (category, category_key) in GAME_RULE_CATEGORIES.iter().enumerate() {
+        let category_label = assets.text(category_key).to_lowercase();
+        let category_matches = !query.is_empty() && category_label.contains(&query);
+        let mut rules: Vec<usize> = GAME_RULES
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.category == category)
+            .filter(|(_, rule)| {
+                if query.is_empty() || category_matches {
+                    return true;
+                }
+                if assets.text(rule.key).to_lowercase().contains(&query) {
+                    return true;
+                }
+                assets
+                    .tooltip(&game_rule_description_key(rule))
+                    .is_some_and(|text| text.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        rules.sort_by_key(|index| assets.text(GAME_RULES[*index].key).to_lowercase());
+        if rules.is_empty() {
+            continue;
+        }
+        rows.push(GameRuleRow::Category(category));
+        rows.extend(rules.into_iter().map(GameRuleRow::Rule));
+    }
+    rows
+}
+
+pub fn game_rules_list_rect(ui: Ui) -> Rect {
+    Rect::new(
+        0,
+        RULES_HEADER,
+        ui.width,
+        (ui.height - RULES_FOOTER - RULES_HEADER).max(0),
+    )
+}
+
+fn rule_row_top(ui: Ui, index: usize, scroll: i32) -> i32 {
+    game_rules_list_rect(ui).y + FIRST_ENTRY + index as i32 * RULE_ROW - scroll
+}
+
+fn max_game_rules_scroll(ui: Ui, assets: &Assets, state: &GameRulesState) -> i32 {
+    let content = FIRST_ENTRY + visible_game_rule_rows(assets, state).len() as i32 * RULE_ROW;
+    (content - game_rules_list_rect(ui).h).max(0)
+}
+
+/// `BooleanRuleEntry`: the 44x20 cycle is right-aligned 45 px inside the row's
+/// content edge, and only the cycle itself takes the click.
+fn rule_switch_rect(ui: Ui, row_y: i32) -> Rect {
+    Rect::new(
+        rule_row_x(ui) + RULES_ROW_WIDTH - CONTENT_PAD - 45,
+        row_y + CONTENT_PAD,
+        44,
+        BUTTON_HEIGHT,
+    )
+}
+
+fn rule_at(assets: &Assets, ui: Ui, state: &GameRulesState, mouse: (i32, i32)) -> Option<usize> {
+    let list = game_rules_list_rect(ui);
+    if !list.contains(mouse.0, mouse.1) {
+        return None;
+    }
+    for (row, entry) in visible_game_rule_rows(assets, state).into_iter().enumerate() {
+        let GameRuleRow::Rule(rule) = entry else {
+            continue;
+        };
+        let top = rule_row_top(ui, row, state.scroll);
+        if rule_switch_rect(ui, top).contains(mouse.0, mouse.1) {
+            return Some(rule);
+        }
+    }
+    None
+}
+
+pub fn game_rules_widgets(assets: &Assets, ui: Ui) -> Widgets {
+    let (left, right) = sub_buttons(ui);
+    let y = sub_footer_y(ui);
+    let mut widgets = Widgets::new();
+    widgets.text_field(
+        Rect::new(ui.width / 2 - 100, 17, 200, 15),
+        GAME_RULES_SEARCH_ID,
+    );
+    widgets.button(
+        Rect::new(left, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("gui.done"),
+        GAME_RULES_DONE_ID,
+    );
+    widgets.button(
+        Rect::new(right, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("gui.cancel"),
+        GAME_RULES_CANCEL_ID,
+    );
+    widgets
+}
+
+fn draw_game_rules_list(
+    painter: &mut Painter,
+    assets: &Assets,
+    ui: Ui,
+    state: &GameRulesState,
+    mouse: (i32, i32),
+) {
+    let list = game_rules_list_rect(ui);
+    painter.push_clip(list);
+    let row_x = rule_row_x(ui);
+    let content_x = row_x + CONTENT_PAD;
+    for (row, entry) in visible_game_rule_rows(assets, state).into_iter().enumerate() {
+        let top = rule_row_top(ui, row, state.scroll);
+        if top + RULE_ROW < list.y || top > list.y + list.h {
+            continue;
+        }
+        match entry {
+            GameRuleRow::Category(category) => {
+                let label = assets.text(GAME_RULE_CATEGORIES[category]);
+                let width = assets.font.width_bold(&label);
+                // `CategoryRuleEntry` centres its `FocusableTextWidget` on the
+                // row, and the label is bold yellow and underlined.
+                draw_underlined(
+                    painter,
+                    assets,
+                    &label,
+                    row_x + RULES_ROW_WIDTH / 2 - width / 2,
+                    top + CONTENT_PAD + 6,
+                    0xFFFF_FF55,
+                );
+            }
+            GameRuleRow::Rule(rule) => {
+                let label = assets.text(GAME_RULES[rule].key);
+                let lines = assets.font.wrap(&label, 170);
+                let text_y = if lines.len() > 1 {
+                    top + CONTENT_PAD
+                } else {
+                    top + CONTENT_PAD + 5
+                };
+                for (line, text) in lines.iter().enumerate() {
+                    assets.font.draw(
+                        painter,
+                        text,
+                        content_x + 5,
+                        text_y + line as i32 * 10,
+                        WHITE,
+                        true,
+                    );
+                }
+                let switch = rule_switch_rect(ui, top);
+                let hovered = switch.contains(mouse.0, mouse.1);
+                widget::button(
+                    painter,
+                    assets,
+                    switch,
+                    &assets.text(if state.values[rule] {
+                        "options.on"
+                    } else {
+                        "options.off"
+                    }),
+                    if hovered {
+                        ButtonState::Hovered
+                    } else {
+                        ButtonState::Normal
+                    },
+                );
+            }
+        }
+    }
+    painter.pop_clip();
+    let max = max_game_rules_scroll(ui, assets, state);
+    draw_scrollbar(
+        painter,
+        assets,
+        list,
+        row_x + RULES_ROW_WIDTH,
+        state.scroll,
+        max + list.h,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_game_rules(
+    frame: &mut Frame,
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &GameRulesState,
+    panorama: &Panorama,
+    fov_degrees: f32,
+    blur: i32,
+    background: Option<&Arc<PanoramaFaces>>,
+    focused: Option<u32>,
+) {
+    let mut painter = Painter::new(frame);
+    menu::draw_background(
+        &mut painter,
+        assets,
+        ui,
+        panorama,
+        fov_degrees,
+        background,
+        blur,
+    );
+    assets.font.draw_centered(
+        &mut painter,
+        &assets.text("editGamerule.title"),
+        ui.width / 2,
+        4,
+        WHITE,
+        true,
+    );
+    let hint = assets.text("gui.game_rule.search");
+    draw_text_field(
+        &mut painter,
+        assets,
+        Rect::new(ui.width / 2 - 100, 17, 200, 15),
+        &state.search,
+        Some(&hint),
+        menu::SEARCH_HINT,
+        true,
+        focused == Some(GAME_RULES_SEARCH_ID),
+        state.search.chars().count(),
+    );
+    let list = game_rules_list_rect(ui);
+    menu::draw_list_chrome(&mut painter, assets, ui, list.y, list.y + list.h);
+    draw_game_rules_list(&mut painter, assets, ui, state, mouse);
+    game_rules_widgets(assets, ui).render(&mut painter, assets, mouse, focused);
+}
+
+pub fn click_game_rules(
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &mut GameRulesState,
+    focus: &mut Option<u32>,
+) -> Action {
+    if let Some(Hit::Click(id)) = game_rules_widgets(assets, ui).hit(mouse) {
+        *focus = Some(id);
+        return match id {
+            GAME_RULES_DONE_ID | GAME_RULES_CANCEL_ID => Action::Pop,
+            _ => Action::None,
+        };
+    }
+    if let Some(rule) = rule_at(assets, ui, state, mouse) {
+        state.values[rule] = !state.values[rule];
+        *focus = None;
+    } else if *focus == Some(GAME_RULES_SEARCH_ID) {
+        *focus = None;
+    }
+    Action::None
+}
+
+pub fn scroll_game_rules(
+    assets: &Assets,
+    ui: Ui,
+    state: &mut GameRulesState,
+    direction: f32,
+) -> bool {
+    let max = max_game_rules_scroll(ui, assets, state);
+    scroll_by(&mut state.scroll, direction, max);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Experiments (`ExperimentsScreen`)
+// ---------------------------------------------------------------------------
+
+/// The default `HeaderAndFooterLayout(screen)`: a 33 px header and footer.
+const EXPERIMENTS_HEADER: i32 = 33;
+const EXPERIMENTS_FOOTER: i32 = 33;
+const EXPERIMENTS_INFO_WIDTH: i32 = 310;
+const EXPERIMENTS_SCROLL_HEIGHT: i32 = 130;
+/// `SwitchGrid.builder(299)`: the grid's own width inside the 310 px column.
+const EXPERIMENTS_GRID_WIDTH: i32 = 299;
+const EXPERIMENTS_SWITCH_WIDTH: i32 = 44;
+const EXPERIMENTS_SWITCH_ROW: i32 = 20;
+/// `withRowSpacing(4)`, applied between the label row, the info row and the
+/// next entry.
+const EXPERIMENT_ROW_GAP: i32 = 4;
+/// `withInfoUnderneath(2, ...).paddingBottom(15)` under the wrapped warning.
+const EXPERIMENTS_INFO_PADDING: i32 = 15;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ExperimentDef {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// The feature packs `ExperimentsScreen` lists (`PackSource.FEATURE`). The 26.3
+/// client ships exactly these three under `data/minecraft/datapacks/`; the
+/// other `dataPack.*` names belong to datapacks of other versions.
+pub const EXPERIMENTS: [ExperimentDef; 3] = [
+    ExperimentDef {
+        name: "dataPack.minecart_improvements.name",
+        description: "dataPack.minecart_improvements.description",
+    },
+    ExperimentDef {
+        name: "dataPack.redstone_experiments.name",
+        description: "dataPack.redstone_experiments.description",
+    },
+    ExperimentDef {
+        name: "dataPack.trade_rebalance.name",
+        description: "dataPack.trade_rebalance.description",
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExperimentsState {
+    pub values: Vec<bool>,
+    pub scroll: i32,
+}
+
+impl Default for ExperimentsState {
+    fn default() -> Self {
+        Self {
+            values: vec![false; EXPERIMENTS.len()],
+            scroll: 0,
+        }
+    }
+}
+
+fn experiments_info(assets: &Assets) -> Vec<String> {
+    assets
+        .font
+        .wrap(&assets.text("selectWorld.experiments.info"), EXPERIMENTS_INFO_WIDTH)
+}
+
+/// First switch row, under the red warning and its 15 px layout padding.
+pub fn experiments_grid_top(assets: &Assets) -> i32 {
+    EXPERIMENTS_HEADER + experiments_info(assets).len() as i32 * 9 + EXPERIMENTS_INFO_PADDING
+}
+
+/// `MultiLineTextWidget` capped at `maxInfoRows` (2) lines.
+fn experiment_info_height(assets: &Assets, index: usize) -> i32 {
+    let description = assets.text(EXPERIMENTS[index].description);
+    let lines = assets.font.wrap(&description, EXPERIMENTS_GRID_WIDTH).len().max(1) as i32;
+    (lines * 9).min(2 * 9)
+}
+
+/// The label/switch row, then the info cell: `rowSpacing` above and below the
+/// widget, so 20 + 4 + (info + 4 + 4).
+fn experiment_row_height(assets: &Assets, index: usize) -> i32 {
+    EXPERIMENTS_SWITCH_ROW + 2 * EXPERIMENT_ROW_GAP + experiment_info_height(assets, index)
+}
+
+fn experiment_row_top(assets: &Assets, state: &ExperimentsState, index: usize) -> i32 {
+    let mut y = experiments_grid_top(assets) - state.scroll;
+    for previous in 0..index {
+        y += experiment_row_height(assets, previous) + EXPERIMENT_ROW_GAP;
+    }
+    y
+}
+
+/// The switch grid's scroll area: `ScrollableLayout` gets the page's remaining
+/// height, but never less than its 130 px minimum.
+fn experiments_view(assets: &Assets, ui: Ui) -> Rect {
+    let top = experiments_grid_top(assets);
+    Rect::new(
+        ui.width / 2 - EXPERIMENTS_INFO_WIDTH / 2,
+        top,
+        EXPERIMENTS_INFO_WIDTH,
+        (ui.height - EXPERIMENTS_FOOTER - top).max(EXPERIMENTS_SCROLL_HEIGHT),
+    )
+}
+
+fn experiments_grid_height(assets: &Assets) -> i32 {
+    let rows: i32 = (0..EXPERIMENTS.len())
+        .map(|index| experiment_row_height(assets, index))
+        .sum();
+    rows + (EXPERIMENTS.len() as i32 - 1).max(0) * EXPERIMENT_ROW_GAP
+}
+
+fn max_experiments_scroll(assets: &Assets, ui: Ui) -> i32 {
+    (experiments_grid_height(assets) - experiments_view(assets, ui).h).max(0)
+}
+
+/// The switch is right-aligned in the 299 px grid, not in the 310 px column.
+fn experiment_switch_rect(assets: &Assets, ui: Ui, state: &ExperimentsState, index: usize) -> Rect {
+    let grid_left = ui.width / 2 - EXPERIMENTS_INFO_WIDTH / 2;
+    Rect::new(
+        grid_left + EXPERIMENTS_GRID_WIDTH - EXPERIMENTS_SWITCH_WIDTH,
+        experiment_row_top(assets, state, index),
+        EXPERIMENTS_SWITCH_WIDTH,
+        BUTTON_HEIGHT,
+    )
+}
+
+fn experiment_at(
+    assets: &Assets,
+    ui: Ui,
+    state: &ExperimentsState,
+    mouse: (i32, i32),
+) -> Option<usize> {
+    let view = experiments_view(assets, ui);
+    if !view.contains(mouse.0, mouse.1) {
+        return None;
+    }
+    (0..EXPERIMENTS.len())
+        .find(|index| experiment_switch_rect(assets, ui, state, *index).contains(mouse.0, mouse.1))
+}
+
+pub fn experiments_widgets(assets: &Assets, ui: Ui) -> Widgets {
+    let (left, right) = sub_buttons(ui);
+    let y = sub_footer_y(ui);
+    let mut widgets = Widgets::new();
+    widgets.button(
+        Rect::new(left, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("gui.done"),
+        EXPERIMENTS_DONE_ID,
+    );
+    widgets.button(
+        Rect::new(right, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("gui.cancel"),
+        EXPERIMENTS_CANCEL_ID,
+    );
+    widgets
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_experiments(
+    frame: &mut Frame,
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &ExperimentsState,
+    panorama: &Panorama,
+    fov_degrees: f32,
+    blur: i32,
+    background: Option<&Arc<PanoramaFaces>>,
+    focused: Option<u32>,
+) {
+    let mut painter = Painter::new(frame);
+    menu::draw_background(
+        &mut painter,
+        assets,
+        ui,
+        panorama,
+        fov_degrees,
+        background,
+        blur,
+    );
+    assets.font.draw_centered(
+        &mut painter,
+        &assets.text("selectWorld.experiments"),
+        ui.width / 2,
+        SUB_TITLE_Y,
+        WHITE,
+        true,
+    );
+    let info = experiments_info(assets);
+    let left = ui.width / 2 - EXPERIMENTS_INFO_WIDTH / 2;
+    // `ExperimentsScreen.INFO` is styled `ChatFormatting.RED`.
+    for (line, text) in info.iter().enumerate() {
+        assets.font.draw(
+            &mut painter,
+            text,
+            left,
+            EXPERIMENTS_HEADER + line as i32 * 9,
+            0xFFFF_5555,
+            true,
+        );
+    }
+    let view = experiments_view(assets, ui);
+    painter.push_clip(view);
+    for (index, experiment) in EXPERIMENTS.iter().enumerate() {
+        let top = experiment_row_top(assets, state, index);
+        if top + experiment_row_height(assets, index) < view.y || top > view.y + view.h {
+            continue;
+        }
+        assets.font.draw(
+            &mut painter,
+            &assets.text(experiment.name),
+            left,
+            top,
+            WHITE,
+            true,
+        );
+        let switch = experiment_switch_rect(assets, ui, state, index);
+        widget::button(
+            &mut painter,
+            assets,
+            switch,
+            &assets.text(if state.values[index] {
+                "options.on"
+            } else {
+                "options.off"
+            }),
+            if switch.contains(mouse.0, mouse.1) {
+                ButtonState::Hovered
+            } else {
+                ButtonState::Normal
+            },
+        );
+        // The info cell sits one `rowSpacing` below the label row, with the
+        // same spacing as padding inside it.
+        let description = assets.text(experiment.description);
+        for (line, text) in assets
+            .font
+            .wrap(&description, EXPERIMENTS_GRID_WIDTH)
+            .iter()
+            .enumerate()
+        {
+            assets.font.draw(
+                &mut painter,
+                text,
+                left,
+                top + EXPERIMENTS_SWITCH_ROW + 2 * EXPERIMENT_ROW_GAP + line as i32 * 9,
+                0xFFA0_A0A0,
+                true,
+            );
+        }
+    }
+    painter.pop_clip();
+    let max = max_experiments_scroll(assets, ui);
+    draw_scrollbar(
+        &mut painter,
+        assets,
+        view,
+        // `ScrollableLayout` keeps its scrollbar inside its own 310 px box.
+        view.x + view.w - 14,
+        state.scroll,
+        max + view.h,
+    );
+    experiments_widgets(assets, ui).render(&mut painter, assets, mouse, focused);
+}
+
+pub fn click_experiments(
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &mut ExperimentsState,
+    focus: &mut Option<u32>,
+) -> Action {
+    if let Some(Hit::Click(id)) = experiments_widgets(assets, ui).hit(mouse) {
+        *focus = Some(id);
+        return match id {
+            EXPERIMENTS_DONE_ID | EXPERIMENTS_CANCEL_ID => Action::Pop,
+            _ => Action::None,
+        };
+    }
+    if let Some(index) = experiment_at(assets, ui, state, mouse) {
+        state.values[index] = !state.values[index];
+        *focus = None;
+    }
+    Action::None
+}
+
+pub fn scroll_experiments(
+    assets: &Assets,
+    ui: Ui,
+    state: &mut ExperimentsState,
+    direction: f32,
+) -> bool {
+    let max = max_experiments_scroll(assets, ui);
+    scroll_by(&mut state.scroll, direction, max);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Data Packs (`PackSelectionScreen` in data-pack mode)
+// ---------------------------------------------------------------------------
+
+const DATA_PACKS_HEADER: i32 = 49;
+const DATA_PACKS_LIST_WIDTH: i32 = 200;
+const DATA_PACKS_ROW: i32 = 36;
+const DATA_PACKS_HEADER_ROW: i32 = 13;
+const DATA_PACKS_ICON: i32 = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DataPackList {
+    Available,
+    Selected,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataPacksState {
+    pub available_scroll: i32,
+    pub selected_scroll: i32,
+    pub search: String,
+}
+
+/// One row of the data pack screen. The source suffix is what
+/// `pack.nameAndSource` prints after the name: `(built-in)` or `(feature)`.
+#[derive(Clone, Copy)]
+struct DataPackDef {
+    name: &'static str,
+    description: &'static str,
+    /// Item key whose sprite fills the 32x32 icon cell; `None` uses the
+    /// vanilla `pack.png`, which is the built-in pack's own icon.
+    icon: Option<&'static str>,
+    source: &'static str,
+}
+
+/// The built-in pack every world keeps at the bottom of the selected list.
+const VANILLA_DATA_PACK: DataPackDef = DataPackDef {
+    name: "dataPack.vanilla.name",
+    description: "dataPack.vanilla.description",
+    icon: None,
+    source: "pack.source.builtin",
+};
+
+/// The `PackSource.FEATURE` datapacks the 26.3 client ships. Their own
+/// `pack.png` is cobblestone, so the feature rows all show that sprite.
+const FEATURE_DATA_PACKS: [DataPackDef; 3] = [
+    DataPackDef {
+        name: "dataPack.minecart_improvements.name",
+        description: "dataPack.minecart_improvements.description",
+        icon: Some("block.minecraft.cobblestone"),
+        source: "pack.source.feature",
+    },
+    DataPackDef {
+        name: "dataPack.redstone_experiments.name",
+        description: "dataPack.redstone_experiments.description",
+        icon: Some("block.minecraft.cobblestone"),
+        source: "pack.source.feature",
+    },
+    DataPackDef {
+        name: "dataPack.trade_rebalance.name",
+        description: "dataPack.trade_rebalance.description",
+        icon: Some("block.minecraft.cobblestone"),
+        source: "pack.source.feature",
+    },
+];
+
+/// The rows of one list after the search box filtered them.
+fn filtered_data_packs(
+    assets: &Assets,
+    state: &DataPacksState,
+    list: DataPackList,
+) -> Vec<&'static DataPackDef> {
+    let query = state.search.trim().to_lowercase();
+    let packs: &[DataPackDef] = match list {
+        DataPackList::Available => &FEATURE_DATA_PACKS,
+        DataPackList::Selected => std::slice::from_ref(&VANILLA_DATA_PACK),
+    };
+    packs
+        .iter()
+        .filter(|pack| query.is_empty() || assets.text(pack.name).to_lowercase().contains(&query))
+        .collect()
+}
+
+fn data_pack_list_rect(ui: Ui, list: DataPackList) -> Rect {
+    let x = match list {
+        DataPackList::Available => ui.width / 2 - 215,
+        DataPackList::Selected => ui.width / 2 + 15,
+    };
+    Rect::new(
+        x,
+        DATA_PACKS_HEADER,
+        DATA_PACKS_LIST_WIDTH,
+        (ui.height - DATA_PACKS_HEADER - 33).max(0),
+    )
+}
+
+fn data_pack_row_top(index: usize, scroll: i32) -> i32 {
+    DATA_PACKS_HEADER + FIRST_ENTRY + DATA_PACKS_HEADER_ROW + index as i32 * DATA_PACKS_ROW - scroll
+}
+
+fn data_pack_rows(assets: &Assets, state: &DataPacksState, list: DataPackList) -> usize {
+    filtered_data_packs(assets, state, list).len()
+}
+
+fn max_data_pack_scroll(assets: &Assets, ui: Ui, state: &DataPacksState, list: DataPackList) -> i32 {
+    let content = FIRST_ENTRY
+        + DATA_PACKS_HEADER_ROW
+        + data_pack_rows(assets, state, list) as i32 * DATA_PACKS_ROW;
+    (content - data_pack_list_rect(ui, list).h).max(0)
+}
+
+fn data_pack_scroll(state: &DataPacksState, list: DataPackList) -> i32 {
+    match list {
+        DataPackList::Available => state.available_scroll,
+        DataPackList::Selected => state.selected_scroll,
+    }
+}
+
+pub fn data_packs_search_rect(ui: Ui) -> Rect {
+    Rect::new(ui.width / 2 - 100, 30, 200, 15)
+}
+
+pub fn data_packs_widgets(assets: &Assets, ui: Ui) -> Widgets {
+    let (left, right) = sub_buttons(ui);
+    let y = sub_footer_y(ui);
+    let mut widgets = Widgets::new();
+    widgets.text_field(data_packs_search_rect(ui), DATA_PACKS_SEARCH_ID);
+    widgets.button(
+        Rect::new(left, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("pack.openFolder"),
+        DATA_PACKS_OPEN_FOLDER_ID,
+    );
+    widgets.button(
+        Rect::new(right, y, SUB_BUTTON_WIDTH, BUTTON_HEIGHT),
+        assets.text("gui.done"),
+        DATA_PACKS_DONE_ID,
+    );
+    widgets
+}
+
+fn draw_data_pack_list(
+    painter: &mut Painter,
+    assets: &Assets,
+    ui: Ui,
+    state: &DataPacksState,
+    list: DataPackList,
+    mouse: (i32, i32),
+) {
+    let rect = data_pack_list_rect(ui, list);
+    menu::draw_list_background(painter, assets, rect);
+    painter.push_clip(rect);
+    let content_x = rect.x + CONTENT_PAD * 2;
+    let content_right = rect.x + rect.w - CONTENT_PAD * 2;
+    // `Available` / `Selected` header entry, bold and underlined.
+    let label = assets.text(match list {
+        DataPackList::Available => "pack.available.title",
+        DataPackList::Selected => "pack.selected.title",
+    });
+    let width = assets.font.width_bold(&label);
+    draw_underlined(
+        painter,
+        assets,
+        &label,
+        content_x + (content_right - content_x) / 2 - width / 2,
+        rect.y + FIRST_ENTRY + CONTENT_PAD,
+        WHITE,
+    );
+    let scroll = data_pack_scroll(state, list);
+    for (index, pack) in filtered_data_packs(assets, state, list).iter().enumerate() {
+        let top = data_pack_row_top(index, scroll);
+        if top + DATA_PACKS_ROW < rect.y || top > rect.y + rect.h {
+            continue;
+        }
+        // `PackEntry.extractContent`: the 32x32 icon sits at the content
+        // origin and the name starts 34 px in, 1 px down, with the wrapped
+        // description on the row below it.
+        let content_y = top + CONTENT_PAD;
+        let icon = Rect::new(content_x, content_y, DATA_PACKS_ICON, DATA_PACKS_ICON);
+        let texture = match pack.icon {
+            Some(item) => item_texture(assets, item),
+            None => assets.textures.texture("pack.png"),
+        };
+        if let Some(texture) = texture {
+            let src_w = texture.width.min(32) as f32;
+            let src_h = texture.height.min(32) as f32;
+            painter.rect(
+                &texture,
+                icon,
+                [0.0, 0.0, src_w, src_h],
+                WHITE,
+                Filter::Nearest,
+            );
+        } else {
+            // A pack without an icon gets `misc/unknown_pack.png`.
+            painter.rect(
+                &assets.unknown_pack,
+                icon,
+                [
+                    0.0,
+                    0.0,
+                    assets.unknown_pack.width as f32,
+                    assets.unknown_pack.height as f32,
+                ],
+                WHITE,
+                Filter::Nearest,
+            );
+        }
+        let name = assets.text(pack.name);
+        let source = assets.text(pack.source);
+        let label = assets.text_args("pack.nameAndSource", &[&name, &source]);
+        assets.font.draw(
+            painter,
+            &label,
+            content_x + DATA_PACKS_ICON + CONTENT_PAD,
+            content_y + 1,
+            WHITE,
+            true,
+        );
+        let description = assets.text(pack.description);
+        for (line, text) in assets.font.wrap(&description, 157).iter().take(2).enumerate() {
+            assets.font.draw(
+                painter,
+                text,
+                content_x + DATA_PACKS_ICON + CONTENT_PAD,
+                content_y + 12 + line as i32 * 9,
+                0xFFAA_AAAA,
+                true,
+            );
+        }
+        if icon.contains(mouse.0, mouse.1) {
+            painter.fill(&assets.white, icon, 0xA090_9090);
+        }
+    }
+    painter.pop_clip();
+    let max = max_data_pack_scroll(assets, ui, state, list);
+    draw_scrollbar(
+        painter,
+        assets,
+        rect,
+        rect.x + rect.w - 8,
+        scroll,
+        max + rect.h,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_data_packs(
+    frame: &mut Frame,
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    state: &DataPacksState,
+    panorama: &Panorama,
+    fov_degrees: f32,
+    blur: i32,
+    background: Option<&Arc<PanoramaFaces>>,
+    focused: Option<u32>,
+) {
+    let mut painter = Painter::new(frame);
+    menu::draw_background(
+        &mut painter,
+        assets,
+        ui,
+        panorama,
+        fov_degrees,
+        background,
+        blur,
+    );
+    assets.font.draw_centered(
+        &mut painter,
+        &assets.text("dataPack.title"),
+        ui.width / 2,
+        4,
+        WHITE,
+        true,
+    );
+    assets.font.draw_centered(
+        &mut painter,
+        &assets.text("pack.dropInfo"),
+        ui.width / 2,
+        17,
+        0xFFAA_AAAA,
+        true,
+    );
+    let hint = assets.text("gui.packSelection.search");
+    draw_text_field(
+        &mut painter,
+        assets,
+        data_packs_search_rect(ui),
+        &state.search,
+        Some(&hint),
+        menu::SEARCH_HINT,
+        true,
+        focused == Some(DATA_PACKS_SEARCH_ID),
+        state.search.chars().count(),
+    );
+    draw_data_pack_list(&mut painter, assets, ui, state, DataPackList::Available, mouse);
+    draw_data_pack_list(&mut painter, assets, ui, state, DataPackList::Selected, mouse);
+    data_packs_widgets(assets, ui).render(&mut painter, assets, mouse, focused);
+}
+
+pub fn click_data_packs(
+    assets: &Assets,
+    ui: Ui,
+    mouse: (i32, i32),
+    focus: &mut Option<u32>,
+) -> Action {
+    if let Some(Hit::Click(id)) = data_packs_widgets(assets, ui).hit(mouse) {
+        *focus = Some(id);
+        return match id {
+            // There is no world folder to open yet and data packs are not
+            // read; Done leaves the page.
+            DATA_PACKS_DONE_ID => Action::Pop,
+            _ => Action::None,
+        };
+    }
+    if *focus == Some(DATA_PACKS_SEARCH_ID) {
+        *focus = None;
+    }
+    Action::None
+}
+
+pub fn scroll_data_packs(
+    assets: &Assets,
+    ui: Ui,
+    state: &mut DataPacksState,
+    direction: f32,
+) -> bool {
+    let available = max_data_pack_scroll(assets, ui, state, DataPackList::Available);
+    let selected = max_data_pack_scroll(assets, ui, state, DataPackList::Selected);
+    scroll_by(&mut state.available_scroll, direction, available);
+    scroll_by(&mut state.selected_scroll, direction, selected);
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -985,7 +3445,7 @@ pub fn render_create_world(
     if state.tab == 1 {
         // The `SwitchGrid` labels are plain `StringWidget`s; only the small
         // right-hand ON/OFF cycle is clickable.
-        let switches = world_top(ui) + 20 + ROW_GAP + 33 + ROW_GAP;
+        let switches = world_top(ui) + 20 + ROW_GAP + 33 + ROW_GAP + 4;
         for (row, key) in ["selectWorld.mapFeatures", "selectWorld.bonusItems"]
             .iter()
             .enumerate()
@@ -1045,7 +3505,12 @@ pub fn click_create_world(
             state.world_type = (state.world_type + 1) % WORLD_TYPES.len();
             Action::None
         }
-        CREATE_CUSTOMIZE_ID => Action::MissingScreen("selectWorld.customizeType"),
+        // Only the flat and single-biome types have a preset editor, so the
+        // button is disabled (and never hit) on the other generators.
+        CREATE_CUSTOMIZE_ID => match customize_kind(state.world_type) {
+            Some(_) => Action::Push(ScreenId::Customize),
+            None => Action::None,
+        },
         CREATE_MAP_FEATURES_ID => {
             state.structures = !state.structures;
             Action::None
@@ -1054,9 +3519,9 @@ pub fn click_create_world(
             state.bonus_chest = !state.bonus_chest;
             Action::None
         }
-        CREATE_GAME_RULES_ID => Action::MissingScreen("selectWorld.gameRules"),
-        CREATE_EXPERIMENTS_ID => Action::MissingScreen("selectWorld.experiments"),
-        CREATE_DATA_PACKS_ID => Action::MissingScreen("selectWorld.dataPacks"),
+        CREATE_GAME_RULES_ID => Action::Push(ScreenId::GameRules),
+        CREATE_EXPERIMENTS_ID => Action::Push(ScreenId::Experiments),
+        CREATE_DATA_PACKS_ID => Action::Push(ScreenId::DataPacks),
         CREATE_CREATE_ID => Action::MissingScreen("selectWorld.create"),
         CREATE_CANCEL_ID => Action::Pop,
         _ => Action::None,
@@ -1135,9 +3600,12 @@ mod tests {
         // Customize share a row; the switch grid follows the seed group.
         assert_rect(&world, CREATE_WORLD_TYPE_ID, 272, 75, 150, 20);
         assert_rect(&world, CREATE_CUSTOMIZE_ID, 432, 75, 150, 20);
-        assert_rect(&world, CREATE_SEED_ID, 273, 116, 308, 20);
-        assert_rect(&world, CREATE_MAP_FEATURES_ID, 538, 144, 44, 20);
-        assert_rect(&world, CREATE_BONUS_ID, 538, 168, 44, 20);
+        // The seed group spans both columns from the grid's left edge (one
+        // pixel left of the old centre-154 box), and `SwitchGrid` starts one
+        // row-spacing below its zero-high spacer row.
+        assert_rect(&world, CREATE_SEED_ID, 272, 116, 308, 20);
+        assert_rect(&world, CREATE_MAP_FEATURES_ID, 538, 148, 44, 20);
+        assert_rect(&world, CREATE_BONUS_ID, 538, 172, 44, 20);
         assert!(world.rect_of(CREATE_GAME_MODE_ID).is_none());
         state.tab = 2;
         let more = create_world_widgets(&assets(), ui(), &state);
@@ -1261,5 +3729,352 @@ mod tests {
         assert_eq!(state.world_type, 0);
         assert!(state.structures);
         assert!(!state.bonus_chest);
+    }
+
+    #[test]
+    fn customize_is_only_enabled_for_flat_and_single_biome() {
+        let assets = assets();
+        for (world_type, enabled) in [(0usize, false), (1, true), (2, false), (3, false), (4, true)] {
+            let mut state = CreateWorldState::default();
+            state.tab = 1;
+            state.world_type = world_type;
+            let widgets = create_world_widgets(&assets, ui(), &state);
+            assert_eq!(
+                widgets.ids().contains(&CREATE_CUSTOMIZE_ID),
+                enabled,
+                "world type {world_type}"
+            );
+            // The button keeps its place whether it is enabled or not.
+            assert_rect(&widgets, CREATE_CUSTOMIZE_ID, 432, 75, 150, 20);
+            let mut focus = None;
+            let action = click_create_world(&assets, ui(), (434, 77), &mut state, &mut focus);
+            if enabled {
+                assert_eq!(action, Action::Push(ScreenId::Customize));
+            } else {
+                assert_eq!(action, Action::None, "a disabled Customize takes no click");
+            }
+        }
+        assert_eq!(customize_kind(1), Some(CustomizeKind::Flat));
+        assert_eq!(customize_kind(4), Some(CustomizeKind::SingleBiome));
+        assert_eq!(customize_kind(0), None);
+    }
+
+    #[test]
+    fn create_world_sub_screens_open_their_pages() {
+        let assets = assets();
+        let mut state = CreateWorldState::default();
+        state.tab = 2;
+        let mut focus = None;
+        for (id, screen) in [
+            (CREATE_GAME_RULES_ID, ScreenId::GameRules),
+            (CREATE_EXPERIMENTS_ID, ScreenId::Experiments),
+            (CREATE_DATA_PACKS_ID, ScreenId::DataPacks),
+        ] {
+            let rect = create_world_widgets(&assets, ui(), &state)
+                .rect_of(id)
+                .unwrap_or_else(|| panic!("widget {id}"));
+            let action = click_create_world(
+                &assets,
+                ui(),
+                (rect.x + 2, rect.y + 2),
+                &mut state,
+                &mut focus,
+            );
+            assert_eq!(action, Action::Push(screen), "widget {id}");
+        }
+    }
+
+    #[test]
+    fn flat_customize_disables_remove_until_a_layer_is_selected() {
+        let assets = assets();
+        let ui = ui();
+        let mut state = CustomizeState::default();
+        let widgets = customize_widgets(&assets, ui, CustomizeKind::Flat, &state);
+        // `CreateFlatWorldScreen`: 64 px footer, Remove Layer | Presets over
+        // Done | Cancel, 4 px apart.
+        assert_rect(&widgets, CUSTOMIZE_REMOVE_LAYER_ID, 273, 426, 150, 20);
+        assert_rect(&widgets, CUSTOMIZE_PRESETS_ID, 431, 426, 150, 20);
+        assert_rect(&widgets, CUSTOMIZE_DONE_ID, 273, 450, 150, 20);
+        assert_rect(&widgets, CUSTOMIZE_CANCEL_ID, 431, 450, 150, 20);
+        assert!(!widgets.ids().contains(&CUSTOMIZE_REMOVE_LAYER_ID));
+
+        // The layer list starts under the 33 px header and its 13 px row, so
+        // the top layer's 24 px slot is 48..72; clicking it selects it.
+        let mut focus = None;
+        // The list is full-width but its entries are 220 px rows centred on
+        // the screen, so a click at the left edge selects nothing.
+        click_customize(
+            &assets,
+            ui,
+            (100, 55),
+            CustomizeKind::Flat,
+            &mut state,
+            &mut focus,
+        );
+        assert_eq!(state.selected_layer, None);
+        let action = click_customize(
+            &assets,
+            ui,
+            (400, 55),
+            CustomizeKind::Flat,
+            &mut state,
+            &mut focus,
+        );
+        assert_eq!(action, Action::None);
+        assert_eq!(state.selected_layer, Some(0));
+        let widgets = customize_widgets(&assets, ui, CustomizeKind::Flat, &state);
+        assert!(widgets.ids().contains(&CUSTOMIZE_REMOVE_LAYER_ID));
+
+        click_customize(
+            &assets,
+            ui,
+            (275, 428),
+            CustomizeKind::Flat,
+            &mut state,
+            &mut focus,
+        );
+        assert_eq!(state.layers.len(), 2);
+        assert_eq!(state.selected_layer, None);
+    }
+
+    #[test]
+    fn flat_customize_selects_and_reports_layer_heights() {
+        let assets = assets();
+        let state = CustomizeState::default();
+        assert_eq!(state.layers.len(), 3);
+        assert_eq!(
+            height_label(&assets, &state, 0),
+            assets.text("createWorld.customize.flat.layer.top").replace("%s", "1")
+        );
+        assert_eq!(
+            height_label(&assets, &state, 1),
+            assets.text("createWorld.customize.flat.layer").replace("%s", "2")
+        );
+        assert_eq!(
+            height_label(&assets, &state, 2),
+            assets.text("createWorld.customize.flat.layer.bottom").replace("%s", "1")
+        );
+        // Three 24 px rows and the 13 px header do not overflow the list.
+        assert_eq!(max_layer_scroll(ui(), &state), 0);
+    }
+
+    #[test]
+    fn single_biome_customize_filters_biomes_and_selects() {
+        let assets = assets();
+        let ui = ui();
+        let mut state = CustomizeState::default();
+        state.biome_search = "desert".to_owned();
+        let filtered = filtered_biomes(&assets, &state);
+        assert_eq!(filtered.len(), 1, "only Desert contains `desert`");
+        assert!(assets.text(BIOMES[filtered[0]]).contains("Desert"));
+
+        let widgets = customize_widgets(&assets, ui, CustomizeKind::SingleBiome, &state);
+        // `CreateBuffetWorldScreen`: title over a 200x15 search box in the
+        // 40 px header, Done | Cancel in the 33 px footer.
+        assert_rect(&widgets, CUSTOMIZE_BIOME_SEARCH_ID, 326, 19, 200, 15);
+        assert_rect(&widgets, CUSTOMIZE_DONE_ID, 273, 454, 150, 20);
+        assert_rect(&widgets, CUSTOMIZE_CANCEL_ID, 431, 454, 150, 20);
+
+        // First filtered row is at 40 + 2, 15 px tall.
+        let mut focus = None;
+        click_customize(
+            &assets,
+            ui,
+            (400, 44),
+            CustomizeKind::SingleBiome,
+            &mut state,
+            &mut focus,
+        );
+        assert_eq!(state.biome, filtered[0]);
+    }
+
+    #[test]
+    fn game_rules_toggle_and_search() {
+        let assets = assets();
+        let ui = ui();
+        let mut state = GameRulesState::default();
+        let index = GAME_RULES
+            .iter()
+            .position(|rule| rule.key == "gamerule.doImmediateRespawn")
+            .expect("rule");
+        assert!(!state.values[index]);
+
+        let rows = visible_game_rule_rows(&assets, &state);
+        let row = rows
+            .iter()
+            .position(|row| *row == GameRuleRow::Rule(index))
+            .expect("visible rule");
+        let switch = rule_switch_rect(ui, rule_row_top(ui, row, 0));
+        let mut focus = None;
+        click_game_rules(
+            &assets,
+            ui,
+            (switch.x + 2, switch.y + 2),
+            &mut state,
+            &mut focus,
+        );
+        assert!(state.values[index]);
+
+        // The search keeps the category header of every matching rule and
+        // drops the rest. It matches the translated label, not the rule id.
+        state.search = "advance time".to_owned();
+        let rows = visible_game_rule_rows(&assets, &state);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, GameRuleRow::Rule(_)))
+                .count(),
+            1
+        );
+        assert!(matches!(rows[0], GameRuleRow::Category(_)));
+
+        let widgets = game_rules_widgets(&assets, ui);
+        assert_rect(&widgets, GAME_RULES_SEARCH_ID, 327, 17, 200, 15);
+        assert_rect(&widgets, GAME_RULES_DONE_ID, 273, 454, 150, 20);
+        assert_rect(&widgets, GAME_RULES_CANCEL_ID, 431, 454, 150, 20);
+    }
+
+    #[test]
+    fn experiments_toggle_switches() {
+        let assets = assets();
+        let ui = ui();
+        let mut state = ExperimentsState::default();
+        let switch = experiment_switch_rect(&assets, ui, &state, 0);
+        assert!(switch.y >= experiments_grid_top(&assets));
+        assert!(switch.x + switch.w <= ui.width / 2 + EXPERIMENTS_INFO_WIDTH / 2);
+        let mut focus = None;
+        click_experiments(
+            &assets,
+            ui,
+            (switch.x + 2, switch.y + 2),
+            &mut state,
+            &mut focus,
+        );
+        assert!(state.values[0]);
+
+        let widgets = experiments_widgets(&assets, ui);
+        assert_rect(&widgets, EXPERIMENTS_DONE_ID, 273, 454, 150, 20);
+        assert_rect(&widgets, EXPERIMENTS_CANCEL_ID, 431, 454, 150, 20);
+    }
+
+    #[test]
+    fn data_pack_lists_match_the_pack_selection_geometry() {
+        let assets = assets();
+        let ui = ui();
+        let state = DataPacksState::default();
+        assert_eq!(data_pack_rows(&assets, &state, DataPackList::Selected), 1);
+        // The three feature datapacks the client ships are the available ones.
+        assert_eq!(data_pack_rows(&assets, &state, DataPackList::Available), 3);
+        let selected = data_pack_list_rect(ui, DataPackList::Selected);
+        let available = data_pack_list_rect(ui, DataPackList::Available);
+        assert_eq!((selected.x, selected.y, selected.w), (442, 49, 200));
+        assert_eq!(available.x, 212);
+        // The first selected row sits under the 13 px header at 64.
+        assert_eq!(data_pack_row_top(0, 0), 64);
+
+        let widgets = data_packs_widgets(&assets, ui);
+        assert_rect(&widgets, DATA_PACKS_SEARCH_ID, 327, 30, 200, 15);
+        assert_rect(&widgets, DATA_PACKS_OPEN_FOLDER_ID, 273, 454, 150, 20);
+        assert_rect(&widgets, DATA_PACKS_DONE_ID, 431, 454, 150, 20);
+    }
+
+    #[test]
+    fn superflat_presets_use_the_263_layout_and_apply_layers() {
+        let assets = assets();
+        let ui = ui();
+        let mut state = PresetsState::default();
+        let widgets = presets_widgets(&assets, ui, &state);
+        // `PresetFlatWorldScreen` keeps its 1.20.1 footer: the 150 px pair at
+        // height - 28, with Use Preset disabled until something is selected.
+        assert_rect(&widgets, PRESETS_CANCEL_ID, 432, 452, 150, 20);
+        assert!(!widgets.ids().contains(&PRESETS_USE_ID));
+
+        // The preset list starts at y = 80 and its rows are 220 px wide.
+        let mut customize = CustomizeState::default();
+        let mut focus = None;
+        click_presets(
+            &assets,
+            ui,
+            (400, 82),
+            &mut state,
+            &mut customize,
+            &mut focus,
+        );
+        assert_eq!(state.selected, Some(0));
+        assert!(state.list_focused);
+        assert_eq!(
+            state.export,
+            "minecraft:bedrock,2*minecraft:dirt,minecraft:grass_block;minecraft:plains"
+        );
+        // Clicking the export box above the list greys the selection border.
+        click_presets(
+            &assets,
+            ui,
+            (100, 45),
+            &mut state,
+            &mut customize,
+            &mut focus,
+        );
+        assert!(!state.list_focused);
+        assert_eq!(state.selected, Some(0), "the box click keeps the preset");
+        assert!(presets_widgets(&assets, ui, &state)
+            .ids()
+            .contains(&PRESETS_USE_ID));
+
+        let action = click_presets(
+            &assets,
+            ui,
+            (310, 454),
+            &mut state,
+            &mut customize,
+            &mut focus,
+        );
+        assert_eq!(action, Action::Pop);
+        assert_eq!(customize.layers.len(), 3);
+        assert_eq!(customize.layers[0].block, "block.minecraft.grass_block");
+        assert_eq!(customize.layers[2].block, "block.minecraft.bedrock");
+    }
+
+    /// `CreateBuffetWorldScreen.init` selects Plains, and `setSelected` scrolls
+    /// it just far enough into view, so the editor does not open at the top of
+    /// the alphabet.
+    #[test]
+    fn single_biome_opens_scrolled_to_plains() {
+        let state = CustomizeState::default();
+        let scroll = initial_biome_scroll(ui());
+        assert!(scroll > 0);
+        let list = customize_list_rect(ui(), CustomizeKind::SingleBiome);
+        let plains = BIOMES
+            .iter()
+            .position(|key| *key == "biome.minecraft.plains")
+            .unwrap();
+        let top = biome_row_top(ui(), plains, scroll);
+        assert!(top >= list.y, "Plains starts inside the list");
+        assert!(top + CUSTOMIZE_BIOME_ROW <= list.y + list.h);
+        // The scrollbar sits beside the 220 px rows, not at the screen edge.
+        let assets = assets();
+        let max = max_biome_scroll(ui(), &assets, &state);
+        let mut state = state;
+        state.biome_scroll = max;
+        let bar = biome_scrollbar_rect(&assets, ui(), &state).expect("scrollbar");
+        assert_eq!(bar.x, customize_row_x(ui()) + CUSTOMIZE_ROW_WIDTH + 8);
+    }
+
+    #[test]
+    fn customize_scroll_lists_clamp_their_offsets() {
+        let assets = assets();
+        let ui = ui();
+        let mut state = CustomizeState::default();
+        for _ in 0..100 {
+            scroll_customize(&assets, ui, CustomizeKind::SingleBiome, &mut state, -1.0);
+        }
+        assert_eq!(
+            state.biome_scroll,
+            max_biome_scroll(ui, &assets, &state),
+            "biome list stops at its end"
+        );
+        for _ in 0..100 {
+            scroll_customize(&assets, ui, CustomizeKind::SingleBiome, &mut state, 1.0);
+        }
+        assert_eq!(state.biome_scroll, 0);
     }
 }

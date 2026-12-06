@@ -59,7 +59,7 @@ const PANORAMA_VERSIONS: [&str; 2] = ["1.20.1", "1.21.1"];
 /// The widget art moved out of 1.20.1's `gui/widgets.png` and `gui/slider.png`
 /// sheets into one file per sprite under `gui/sprites/`; the pack screen's
 /// arrows are `gui/sprites/transferable_list/`, one 32x32 cell each.
-const JAR_FILES: [&str; 29] = [
+const JAR_FILES: [&str; 46] = [
     "textures/font/ascii.png",
     "textures/font/accented.png",
     "textures/font/nonlatin_european.png",
@@ -85,6 +85,25 @@ const JAR_FILES: [&str; 29] = [
     "textures/gui/sprites/tooltip/background.png",
     "textures/gui/sprites/tooltip/frame.png",
     "textures/misc/unknown_pack.png",
+    // The world-creation screens draw item icons: `container/slot` frames the
+    // superflat layer and preset rows, and the block/item sprites fill them.
+    "textures/gui/sprites/container/slot.png",
+    "textures/block/grass_block_side.png",
+    "textures/block/dirt.png",
+    "textures/block/bedrock.png",
+    "textures/block/stone.png",
+    "textures/block/deepslate.png",
+    "textures/block/gravel.png",
+    "textures/block/water_still.png",
+    "textures/block/snow.png",
+    "textures/block/sandstone.png",
+    "textures/block/sand.png",
+    "textures/block/cobblestone.png",
+    "textures/block/short_grass.png",
+    "textures/item/water_bucket.png",
+    "textures/item/feather.png",
+    "textures/item/redstone.png",
+    "textures/item/barrier.png",
     "textures/gui/title/minecraft.png",
     "textures/gui/title/edition.png",
     "texts/splashes.txt",
@@ -109,7 +128,7 @@ const FONT_OBJECTS: [&str; 4] = [
 
 /// Titles likely to be present on disk after a normal start. If any is
 /// missing, the boot screen downloads (or repairs) the whole set.
-const REQUIRED: [&str; 36] = [
+const REQUIRED: [&str; 38] = [
     "assets/minecraft/textures/font/ascii.png",
     "assets/minecraft/textures/gui/sprites/widget/button.png",
     "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png",
@@ -134,6 +153,10 @@ const REQUIRED: [&str; 36] = [
     "assets/minecraft/textures/gui/sprites/widget/checkbox_selected.png",
     "assets/minecraft/textures/gui/sprites/widget/checkbox_selected_highlighted.png",
     "assets/minecraft/textures/gui/sprites/widget/scroller.png",
+    // Icons for the superflat layer rows, the preset rows and the data-pack
+    // list. Without them the build downloads (or repairs) the whole set.
+    "assets/minecraft/textures/gui/sprites/container/slot.png",
+    "assets/minecraft/textures/block/dirt.png",
     "assets/minecraft/textures/gui/sprites/widget/scroller_background.png",
     "assets/minecraft/textures/gui/sprites/friends/friends.png",
     "assets/minecraft/textures/gui/sprites/icon/language.png",

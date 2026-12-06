@@ -1050,10 +1050,12 @@ impl GlSurface {
                 .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
             self.gl
                 .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            self.gl.enable(glow::DEPTH_TEST);
-            self.gl.depth_func(glow::LEQUAL);
-            self.gl.depth_mask(true);
-            self.gl.clear(glow::DEPTH_BUFFER_BIT);
+            // Every pixel of the view is on exactly one cube face, so the six
+            // quads never overlap on screen and need no depth test. Leaving it
+            // on made each jittered pass reject fragments already written by
+            // an earlier pass, so the accumulation (and the dimming folded
+            // into it) varied from face to face.
+            self.gl.disable(glow::DEPTH_TEST);
             self.gl.enable(glow::BLEND);
             self.gl
                 .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
@@ -1083,13 +1085,19 @@ impl GlSurface {
                 fixed.translate(ox, oy, 0.0);
                 fixed.rotate_x(190.0);
                 fixed.rotate_y(-pano.yaw_degrees);
-                fixed.color(1.0, 1.0, 1.0, weight * pano.alpha);
+                // The brightness belongs to the finished backdrop, not to each
+                // accumulation pass. Multiplying it into the pass alpha (as
+                // the previous code did) made the four passes converge to
+                // `1 - (1 - weight * alpha)^4` instead of `alpha`; putting it
+                // in the source colour converges to `alpha * c`, uniformly
+                // dimmed. The software and shader paths multiply once at the
+                // end.
+                fixed.color(pano.alpha, pano.alpha, pano.alpha, *weight);
                 self.gl.draw_arrays(glow::TRIANGLES, 0, 36);
             }
 
             (fixed.disable_client_state)(GL_TEXTURE_COORD_ARRAY);
             (fixed.disable_client_state)(GL_VERTEX_ARRAY);
-            self.gl.disable(glow::DEPTH_TEST);
         }
     }
 

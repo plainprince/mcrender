@@ -60,6 +60,71 @@
       }
     ]
   },
+  "worldcreation": {
+    "bad_pixel_delta": 8,
+    "max_mean_abs": 8.0,
+    "max_bad_pct": 25.0,
+    "max_worst_region": 90.0,
+    "ignore": [
+      {
+        "name": "branding-left",
+        "rect": [0, "h-24", "w/2", 24],
+        "why": "Renderer branding replaces the version string in the corner."
+      },
+      {
+        "name": "copyright",
+        "rect": ["w/2", "h-24", "w/2", 24],
+        "why": "The project's GPL notice replaces Mojang's copyright line."
+      },
+      {
+        "name": "top-right-toast",
+        "rect": ["w-170", 0, 170, 40],
+        "why": "Offline launches can show toasts vanilla only has on an online account."
+      }
+    ],
+    "regions": [
+      {
+        "name": "tab-row",
+        "rect": ["w/2-186", 0, 372, 24],
+        "why": "MenuTabBar: min(400, width) - 28 wide, three centred tabs. A one-pixel drift here moves every tab label."
+      },
+      {
+        "name": "create-footer",
+        "rect": ["w/2-154", "h-26", 308, 20],
+        "why": "Create New World's Create/Cancel pair. 26.3 centres the 20 px row in the 33 px footer, at height - 26."
+      },
+      {
+        "name": "create-grid",
+        "rect": ["w/2-155", 54, 310, 100],
+        "why": "The Game/World grids at one sixth of the body; the seed group and SwitchGrid are both 310 px wide here."
+      },
+      {
+        "name": "more-buttons",
+        "rect": ["w/2-105", 54, 210, 110],
+        "why": "The More tab's Game Rules / Experiments / Data Packs column."
+      },
+      {
+        "name": "customize-rows",
+        "rect": ["w/2-110", 33, 220, "h-97"],
+        "why": "Both customization lists use AbstractSelectionList's 220 px default row width inside a full-width list. Full-width highlights were the visible bug."
+      },
+      {
+        "name": "preset-rows",
+        "rect": ["w/2-110", 80, 220, "h-117"],
+        "why": "PresetFlatWorldScreen's PresetsList: 24 px rows from y 80 to height - 37."
+      },
+      {
+        "name": "customize-footer",
+        "rect": ["w/2-155", "h-58", 310, 52],
+        "why": "The flat editor's two 150 px rows (h-54 and h-30), the biome/data-pack rows at h-26 and the presets pair at h-28."
+      },
+      {
+        "name": "rules-list",
+        "rect": [0, 36, "w", "h-69"],
+        "why": "The game-rule list's category headers and 44 px ON/OFF switches."
+      }
+    ]
+  },
   "screen": {
     "bad_pixel_delta": 8,
     "max_mean_abs": 1.5,

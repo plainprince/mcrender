@@ -271,7 +271,8 @@ disabledBackends:     # comma-separated backends that failed to start
 * `Graphics` cycles through the backends offered on this platform (Auto,
   the platform's native wgpu backends, each OpenGL generation, and Software).
   Applying a different backend rebuilds the renderer **in place**: the old
-  context is dropped first (two GL contexts cannot share one window), the new
+  context is released first (its surface is detached and a wgpu device is
+  destroyed explicitly; two contexts cannot share one window), the new
   backend is created on the same window, and the process, its window and
   everything it holds keep running. Only a changed Graphics choice does this;
   the other video settings are applied without touching the renderer. Nothing
@@ -698,7 +699,13 @@ variables.
   - 1642x1788, GLES 3.0 (GLSL ES 300) vs software: mean 0.023/255, 0.0001% of
     pixels above 32.
   - 1642x1788, fixed-function vs software: mean 4.1/255, 2.4% of pixels above
-    32 (fixed-function filtering and 8-bit blending per panorama pass).
+    32 (fixed-function filtering and 8-bit blending per panorama pass). The
+    fixed-function panorama applies the menu brightness in the source colour
+    and draws its six faces without a depth test; folding the brightness into
+    each pass's alpha made the four passes converge to
+    `1 - (1 - weight * alpha)^4`, and
+    depth-testing the jittered passes rejected fragments face by face, which
+    dimmed the cube unevenly.
   - 3840x2160, Vulkan vs software: mean 0.739/255, 0.025% of pixels above 32.
 - `--debug` draws the FPS, average frame time and a rolling frame-time chart in
   the top-left corner, and resident memory with its own chart in the top-right,
@@ -871,13 +878,25 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
   Home, End and the arrow keys work, up to 32 characters. Hardcore shows Hard
   difficulty and OFF commands and disables both rows until another mode is
   picked. Creating a level is still not
-  implemented: its button opens the "not implemented" page, as do the
-  Customize, Game Rules, Experiments and Data Packs pages. The seed box's
+  implemented: its button opens the "not implemented" page, while the
+  Customize, Game Rules, Experiments and Data Packs buttons each open their
+  own page. The seed box's
   label is `selectWorld.enterSeed`, and its empty value shows the
   `selectWorld.seedInfo` hint ("Leave blank for a random seed"). World Type
   and Customize share the first row; Generate Structures and Bonus Chest use
-  26.3's `SwitchGrid` rows (label left, 44 px ON/OFF toggle right). The world
-  name defaults to 26.3's "New World".
+  26.3's `SwitchGrid` rows (label left, 44 px ON/OFF toggle right). Customize
+  is enabled only while the world type has a preset editor (Superflat or
+  Single Biome), as `WorldTab` does. The Superflat layer editor, the Single
+  Biome picker, Game Rules, Experiments and Data Packs pages are reachable
+  from the Create New World buttons (Done and Cancel return to the form), but
+  their edits are not carried back into it yet. The Superflat Presets button
+  opens `PresetFlatWorldScreen`: the nine built-in presets in the visible-tag
+  order, 24 px rows with an 18 px slot, and `Use Preset` applying the chosen
+  layers and biome to the editor. Both customisation lists use
+  `AbstractSelectionList`'s 220 px centred rows inside the full-width list, so
+  highlights and labels no longer span the screen, and `HeaderAndFooterLayout`
+  pages centre their 20 px footer row at `height - 26`. The world name defaults
+  to 26.3's "New World".
 - No system OpenAL is installed on this machine, so the library actually
   loaded here is the one the first-launch install unpacked into `openal/`
   (Debian's `libopenal1`); the system-library lookup, Windows' `soft_oal.dll`

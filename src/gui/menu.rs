@@ -10,7 +10,7 @@
 //!   at `y = 20` and the first 150x20 row at `y = 36` (3 px below the
 //!   separator), 25 px apart. The
 //!   two footer buttons (of which there are two in accessibility and video)
-//!   are 150 px wide at `height - 27`, 10 px apart. Two-pixel separator
+//!   are 150 px wide at `height - 26`, 10 px apart. Two-pixel separator
 //!   strips sit at `y = 31` and `height - 33`.
 //! * `LanguageSelectScreen`: same header/footer chrome; warning at
 //!   `height - 56`.
@@ -124,6 +124,17 @@ pub enum ScreenId {
     Multiplayer,
     /// `CreateWorldScreen`: the tabbed new-world form.
     CreateWorld,
+    /// `CreateFlatWorldScreen` or `CreateBuffetWorldScreen`, depending on the
+    /// world type the Customize button was pressed on.
+    Customize,
+    /// `WorldCreationGameRulesScreen`: the game-rule editor.
+    GameRules,
+    /// `ExperimentsScreen`: the feature-pack toggles.
+    Experiments,
+    /// `PackSelectionScreen` for the world's data packs.
+    DataPacks,
+    /// `PresetFlatWorldScreen`: the superflat preset list.
+    Presets,
     /// `SafetyScreen`: the third-party online play warning shown before the
     /// server list.
     MultiplayerWarning,
@@ -678,7 +689,7 @@ fn toggle_label(assets: &Assets, key: &str, value: bool) -> String {
 /// a single 200 px `gui.done`; only the pages that add their own pair use
 /// 150 px buttons.
 fn sound_done(ui: Ui) -> Rect {
-    Rect::new(ui.width / 2 - 100, ui.height - 27, 200, 20)
+    Rect::new(ui.width / 2 - 100, ui.height - 26, 200, 20)
 }
 
 /// `OptionsList` starts its first row four pixels below the section's top edge
@@ -1118,7 +1129,7 @@ pub fn click_options(
 pub fn missing_widgets(ui: Ui) -> Widgets {
     let mut widgets = Widgets::new();
     widgets.button(
-        Rect::new(ui.width / 2 - SUB_DONE_WIDTH / 2, ui.height - 27, SUB_DONE_WIDTH, 20),
+        Rect::new(ui.width / 2 - SUB_DONE_WIDTH / 2, ui.height - 26, SUB_DONE_WIDTH, 20),
         "Done",
         DONE_ID,
     );
@@ -1293,12 +1304,12 @@ pub fn video_widgets(assets: &Assets, ui: Ui, settings: &Settings, tab: usize) -
     // Apply stays under the section, next to the other footer button, on the
     // same 150 px pair with an 8 px gap that Create New World uses.
     widgets.button(
-        Rect::new(ui.width / 2 - 154, ui.height - 28, 150, 20),
+        Rect::new(ui.width / 2 - 154, ui.height - 26, 150, 20),
         "Apply",
         APPLY_ID,
     );
     widgets.button(
-        Rect::new(ui.width / 2 + 4, ui.height - 28, 150, 20),
+        Rect::new(ui.width / 2 + 4, ui.height - 26, 150, 20),
         assets.text("gui.done"),
         DONE_ID,
     );
@@ -1469,6 +1480,11 @@ pub fn drag_slider(
         | ScreenId::Multiplayer
         | ScreenId::MultiplayerWarning
         | ScreenId::CreateWorld
+        | ScreenId::Customize
+        | ScreenId::GameRules
+        | ScreenId::Experiments
+        | ScreenId::DataPacks
+        | ScreenId::Presets
         | ScreenId::Missing => return Action::None,
     };
     let Some(rect) = widgets.rect_of(id) else {

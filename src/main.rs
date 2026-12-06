@@ -35,6 +35,10 @@ pub struct Options {
     pub debug: bool,
     /// Open a settings screen on startup (for screenshots and testing).
     pub screen: Option<gui::menu::ScreenId>,
+    /// Create New World tab to select when `--screen createworld*` is used.
+    pub screen_tab: Option<usize>,
+    /// World type to preselect for the customize and presets captures.
+    pub screen_world_type: Option<usize>,
     /// Run the normal window loop for this many seconds, print frame-time
     /// statistics and exit.
     pub bench: f64,
@@ -58,6 +62,8 @@ impl Default for Options {
             capture: None,
             debug: false,
             screen: None,
+            screen_tab: None,
+            screen_world_type: None,
             bench: 0.0,
             sound: audio::Backend::Auto,
         }
@@ -161,8 +167,29 @@ impl Options {
                         "warning" | "safety" => gui::menu::ScreenId::MultiplayerWarning,
                         "realms" | "missing" => gui::menu::ScreenId::Missing,
                         "createworld" | "worldcreate" => {
+                            options.screen_tab = Some(0);
                             gui::menu::ScreenId::CreateWorld
                         }
+                        "createworldworld" | "worldcreateworld" => {
+                            options.screen_tab = Some(1);
+                            gui::menu::ScreenId::CreateWorld
+                        }
+                        "createworldmore" | "worldcreatemore" => {
+                            options.screen_tab = Some(2);
+                            gui::menu::ScreenId::CreateWorld
+                        }
+                        "customizeflat" => {
+                            options.screen_world_type = Some(1);
+                            gui::menu::ScreenId::Customize
+                        }
+                        "customizesinglebiome" | "customizebiome" => {
+                            options.screen_world_type = Some(4);
+                            gui::menu::ScreenId::Customize
+                        }
+                        "presets" | "flatpresets" => gui::menu::ScreenId::Presets,
+                        "gamerules" => gui::menu::ScreenId::GameRules,
+                        "experiments" => gui::menu::ScreenId::Experiments,
+                        "datapacks" | "datapack" => gui::menu::ScreenId::DataPacks,
                         other => return Err(format!("unknown screen `{other}`")),
                     })
                 }
@@ -194,7 +221,7 @@ fn print_help() {
          \x20   --sound NAME        auto | openal | alsa | null (UI sounds and menu music)\n\
          \x20   --capture PATH      grab one window frame (OpenGL backends) then exit\n\
          \x20   --debug             overlay FPS, frame time and a frame-time chart\n\
-         \x20   --screen NAME       open a menu: options | sound | video | language | accessibility | resourcepack | mcrender | singleplayer | multiplayer | warning | createworld\n\
+         \x20   --screen NAME       open a menu: options | sound | video | language | accessibility | resourcepack | mcrender | singleplayer | multiplayer | warning | createworld | createworldworld | createworldmore | customizeflat | customizesinglebiome | presets | gamerules | experiments | datapacks\n\
          \x20   --bench SECONDS     measure frame times for a while, print stats, exit\n\
          \x20   --assets DIR        project root containing assets/ (default: crate root)\n\
          \x20   --help              show this help\n\n\

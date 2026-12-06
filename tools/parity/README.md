@@ -52,9 +52,34 @@ screenshot so the comparison uses vanilla's real framebuffer. A tiling window
 manager usually ignores resize requests; the harness reads the actual PNG size
 and renders mcrender at exactly that size instead.
 
+### World creation
+
+`singleplayer` compares the Create World form that 26.3 opens when no level is
+saved. The same harness now walks the form's own navigation and covers every
+page underneath it:
+
+* `createworld-world` / `createworld-more` click the World and More tabs
+  (tab centres at `w/2-1` and `w/2+123`), so the seed group, `SwitchGrid` rows
+  and the More tab's three buttons are captured.
+* `createworld-customize-flat` cycles World Type to Superflat and opens
+  Customize; `createworld-customize-biome` cycles four times to Single Biome.
+  Both use the 220 px centred rows that `AbstractSelectionList` defaults to.
+* `createworld-presets` continues from the flat editor into
+  `PresetFlatWorldScreen` by clicking Presets at `(w/2+80, h-44)`.
+* `createworld-gamerules`, `createworld-experiments` and
+  `createworld-datapacks` click the More tab's three rows at y 91/119/147.
+
+They use the `worldcreation` mask section, whose regions cover the tab strip,
+both grid columns, the footer pair, the list rows, the preset rows and the
+game-rule list. On the mcrender side the matching `--screen` names are
+`createworldworld`, `createworldmore`, `customizeflat`,
+`customizesinglebiome`, `presets`, `gamerules`, `experiments` and `datapacks`;
+the sub-screen names push Create World (and, for `presets`, the flat editor)
+underneath, so captures and Cancel follow the real navigation stack.
+
 ## Masks
 
-`regions.json` has two sections, `title` and `screen`, holding masks and
+`regions.json` has three sections, `title`, `worldcreation` and `screen`, holding masks and
 reported regions in **GUI pixels** (`w`/`h` are the GUI size, simple arithmetic
 allowed); they are multiplied by the capture's GUI scale.
 
