@@ -120,8 +120,8 @@
       },
       {
         "name": "rules-list",
-        "rect": [0, 36, "w", "h-69"],
-        "why": "The game-rule list's category headers and 44 px ON/OFF switches."
+        "rect": ["w/2-110", 36, 220, "h-69"],
+        "why": "The game-rule list's 220 px rows: centred category headers and the right-aligned 44 px ON/OFF switches."
       }
     ]
   },

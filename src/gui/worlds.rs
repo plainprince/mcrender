@@ -1728,7 +1728,7 @@ pub struct PresetsState {
     /// while the list owns the focus, grey once the export box is clicked.
     pub list_focused: bool,
     /// The text in the export box: the selected preset in the game's flat-world
-    /// string format (`height*block,...;biome`).
+    /// string format (`height*block,...;biome`, e.g. `2*minecraft:dirt`).
     pub export: String,
 }
 

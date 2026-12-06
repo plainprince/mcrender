@@ -897,12 +897,24 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
   from the Create New World buttons (Done and Cancel return to the form), but
   their edits are not carried back into it yet. The Superflat Presets button
   opens `PresetFlatWorldScreen`: the nine built-in presets in the visible-tag
-  order, 24 px rows with an 18 px slot, and `Use Preset` applying the chosen
-  layers and biome to the editor. Both customisation lists use
-  `AbstractSelectionList`'s 220 px centred rows inside the full-width list, so
-  highlights and labels no longer span the screen, and `HeaderAndFooterLayout`
+  order, 24 px rows holding the preset's `display` item in an 18 px
+  `container/slot` frame, and `Use Preset` applying the chosen layers and biome
+  to the editor. The export box uses vanilla's `height*block` form
+  (`2*minecraft:dirt`). Both customisation lists use
+  `AbstractSelectionList`'s 220 px centred rows inside the full-width list, and
+  every list scrollbar is the `widget/scroller` pair placed eight pixels right
+  of the rows and draggable like the Language list's. The selected preset's
+  border is white while the list has the focus and grey after a press on the
+  export box, and the preset rows take no hover wash. Game Rules uses the same
+  220 px rows, with the category headings centred and the ON/OFF cycles
+  right-aligned 45 px inside them. Experiments lists the three feature
+  datapacks the 26.3 client ships under a red warning, with vanilla's
+  `SwitchGrid` row spacing, and the data pack page shows the built-in Default
+  pack plus those three as available, each with its icon and `(built-in)` /
+  `(feature)` source suffix. `HeaderAndFooterLayout`
   pages centre their 20 px footer row at `height - 26`. The world name defaults
-  to 26.3's "New World".
+  to 26.3's "New World", and the World Type cycle reads
+  `generator.minecraft.normal` ("Default").
 - No system OpenAL is installed on this machine, so the library actually
   loaded here is the one the first-launch install unpacked into `openal/`
   (Debian's `libopenal1`); the system-library lookup, Windows' `soft_oal.dll`
