@@ -451,12 +451,13 @@ impl Engine {
         let (event_tx, events) = std::sync::mpsc::channel();
         let output = output::open_named(backend, device);
         let name = output.name().to_owned();
+        let wanted = device.to_owned();
         let shared = Arc::clone(&volumes);
         let music_fade = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let mixer_fade = Arc::clone(&music_fade);
         let worker = std::thread::Builder::new()
             .name("audio mixer".to_owned())
-            .spawn(move || mixer::run(output, backend, shared, mixer_fade, command_rx, event_tx))
+            .spawn(move || mixer::run(output, backend, wanted, shared, mixer_fade, command_rx, event_tx))
             .ok();
         Self {
             volumes,
@@ -662,7 +663,9 @@ impl Engine {
                     // gap keeps the menu from sounding broken.
                     self.next_music = Some(now + Duration::from_secs(1));
                 }
-                Event::DeviceLost(name) => eprintln!("[sound] {name} was lost; going silent"),
+                Event::DeviceLost(name) => {
+                    eprintln!("[sound] {name} was lost; reopening when it comes back")
+                }
                 Event::DeviceChanged(name) => {
                     self.device = name;
                     // Vanilla reloads the sound manager on a device change,

@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::audio::decode::Stream;
 use crate::audio::{null, Category, Output, BLOCK_FRAMES, SAMPLE_RATE};
@@ -65,6 +66,13 @@ struct Voice {
 /// Decode at least this many frames ahead (~85 ms at 48 kHz) so a block never
 /// runs dry between packets.
 const AHEAD_FRAMES: usize = 4096;
+
+/// How long the mixer waits before trying a lost device again. The delay
+/// doubles per failure up to [`MAX_REOPEN_DELAY`], so a laptop that is still
+/// suspended is not probed on every block, and a headset that comes back is
+/// picked up within a few seconds.
+const REOPEN_DELAY: Duration = Duration::from_millis(500);
+const MAX_REOPEN_DELAY: Duration = Duration::from_secs(5);
 
 impl Voice {
     fn new(
@@ -176,6 +184,7 @@ impl Voice {
 pub fn run(
     mut output: Box<dyn Output>,
     backend: super::Backend,
+    device: String,
     volumes: Arc<[AtomicU32; Category::COUNT]>,
     music_fade: Arc<AtomicU32>,
     commands: Receiver<Command>,
@@ -184,6 +193,13 @@ pub fn run(
     let mut voices: Vec<Voice> = Vec::new();
     let mut block = vec![0.0f32; BLOCK_FRAMES * 2];
     let mut pcm = vec![0i16; BLOCK_FRAMES * 2];
+    // The device the user picked (`""` is the system default) and the reopen
+    // scheduled after it died. A device that goes away — a suspended laptop, a
+    // replugged headset — comes back instead of leaving the session silent.
+    let mut wanted = device;
+    let mut reopen_at: Option<Instant> = None;
+    let mut reopen_delay = REOPEN_DELAY;
+    let mut retries = 0u32;
     loop {
         let mut shutdown = false;
         while let Ok(command) = commands.try_recv() {
@@ -208,11 +224,17 @@ pub fn run(
                 Command::Reopen { device } => {
                     // Vanilla reloads the sound manager on a device change, so
                     // nothing keeps playing on the old device.
+                    wanted = device.clone();
                     let opened = super::output::open_named(backend, &device);
                     let name = opened.name().to_owned();
                     eprintln!("[sound] {name}");
                     voices.clear();
                     output = opened;
+                    // A device the user picked replaces any pending retry, even
+                    // when it fell back to the silent one.
+                    reopen_at = None;
+                    reopen_delay = REOPEN_DELAY;
+                    retries = 0;
                     let _ = events.send(Event::DeviceChanged(name));
                 }
                 Command::Shutdown => shutdown = true,
@@ -220,6 +242,35 @@ pub fn run(
         }
         if shutdown {
             break;
+        }
+
+        // A lost device is retried in the background. Nothing is reported on
+        // every failed attempt; the first failure explains itself and a
+        // successful reopen is announced.
+        if let Some(at) = reopen_at {
+            if Instant::now() >= at {
+                match super::output::reopen(backend, &wanted) {
+                    Ok(opened) => {
+                        eprintln!("[sound] {}", opened.name());
+                        output = opened;
+                        reopen_at = None;
+                        reopen_delay = REOPEN_DELAY;
+                        retries = 0;
+                        // Like a device switch: vanilla reloads the sound
+                        // manager, so nothing resumes on the dead device.
+                        voices.clear();
+                        let _ = events.send(Event::DeviceChanged(output.name().to_owned()));
+                    }
+                    Err(err) => {
+                        if retries == 0 {
+                            eprintln!("[sound] {err}; retrying");
+                        }
+                        retries += 1;
+                        reopen_delay = (reopen_delay * 2).min(MAX_REOPEN_DELAY);
+                        reopen_at = Some(Instant::now() + reopen_delay);
+                    }
+                }
+            }
         }
 
         block.fill(0.0);
@@ -239,9 +290,12 @@ pub fn run(
         }
         if !output.write(&pcm) {
             let name = output.name().to_owned();
-            eprintln!("[sound] {name} stopped; going silent");
+            eprintln!("[sound] {name} stopped; going silent until it is back");
             let _ = events.send(Event::DeviceLost(name));
             output = Box::new(null::Null::new());
+            reopen_delay = REOPEN_DELAY;
+            retries = 0;
+            reopen_at = Some(Instant::now() + reopen_delay);
         }
         if finished_music {
             let _ = events.send(Event::MusicFinished);
@@ -297,6 +351,7 @@ mod tests {
             super::run(
                 Box::new(Capture { blocks }),
                 crate::audio::Backend::Null,
+                String::new(),
                 Arc::clone(&volumes),
                 Arc::new(AtomicU32::new(1.0f32.to_bits())),
                 command_rx,
@@ -333,6 +388,56 @@ mod tests {
         // A click at vanilla's 0.25 volume is quiet but not silent.
         assert!(peak > 0.0005, "peak {peak}");
         assert!(peak <= 0.25, "peak {peak} is louder than its volume");
+    }
+
+    /// `ALC_CONNECTED` clearing (a laptop lid) or a queue that stops moving
+    /// used to leave the session silent for good. The mixer now reports the
+    /// loss once and keeps trying to open the device again on its own thread.
+    #[test]
+    fn a_lost_device_is_retried_instead_of_staying_silent() {
+        use crate::audio::Backend;
+
+        /// A device that has already died.
+        struct Dead;
+
+        impl Output for Dead {
+            fn name(&self) -> &str {
+                "test device"
+            }
+
+            fn write(&mut self, _samples: &[i16]) -> bool {
+                false
+            }
+        }
+
+        let volumes: Arc<[AtomicU32; Category::COUNT]> = Arc::new(std::array::from_fn(|_| {
+            AtomicU32::new(1.0f32.to_bits())
+        }));
+        let (commands, command_rx) = channel();
+        let (events, event_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            super::run(
+                Box::new(Dead),
+                Backend::Null,
+                String::new(),
+                volumes,
+                Arc::new(AtomicU32::new(1.0f32.to_bits())),
+                command_rx,
+                events,
+            )
+        });
+        // The loss is reported so the Music & Sounds page can show it.
+        match event_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(super::Event::DeviceLost(name)) => assert_eq!(name, "test device"),
+            other => panic!("expected the loss, got {other:?}"),
+        }
+        // The silent device keeps the mixer's clock while the real one is
+        // away, so the worker is still alive a second later rather than
+        // having wedged or spun.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(event_rx.try_recv().is_err(), "a retry reported a recovery it did not have");
+        let _ = commands.send(Command::Shutdown);
+        worker.join().expect("the mixer keeps running after a loss");
     }
 
     fn volumes() -> [AtomicU32; Category::COUNT] {
@@ -398,6 +503,7 @@ mod tests {
             super::run(
                 Box::new(Capture { blocks }),
                 crate::audio::Backend::Null,
+                String::new(),
                 Arc::clone(&volumes),
                 Arc::new(AtomicU32::new(1.0f32.to_bits())),
                 command_rx,

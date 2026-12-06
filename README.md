@@ -747,8 +747,13 @@ textures. Nothing is decoded up front and nothing is decoded on the UI thread:
   `OpenAL32.dll`, `OpenAL.framework/OpenAL`), preferring a 48 kHz context; if
   the library or a device is missing the engine falls back to ALSA
   (`libasound.so.2`, `default` → `sysdefault` → `plughw:0`) and finally to a
-  silent device that paces the mixer like a real one. A device that dies
-  mid-session is replaced by the silent one instead of stopping the app.
+     silent device that paces the mixer like a real one. A device that dies
+   mid-session is replaced by the silent one instead of stopping the app, and
+   the mixer keeps reopening it in the background, so a laptop resumed from
+   suspend or a headset plugged back in plays again instead of staying silent.
+   OpenAL Soft's `ALC_CONNECTED` is checked when the implementation reports it
+   (an implementation without the query is never treated as disconnected), and
+   a source whose queue stops moving is a loss too.
 - **OpenAL install.** A machine with no OpenAL at all gets OpenAL Soft
   downloaded once into `openal/` beside `options.txt`, and the loader uses
   that copy before a device is opened; a system copy always wins when it

@@ -33,6 +33,7 @@ type AlSourceUnqueueBuffers = unsafe extern "C" fn(u32, i32, *mut u32);
 type AlGetString = unsafe extern "C" fn(i32) -> *const i8;
 type AlcGetString = unsafe extern "C" fn(*mut c_void, i32) -> *const i8;
 type AlcIsExtensionPresent = unsafe extern "C" fn(*mut c_void, *const i8) -> u8;
+type AlcGetIntegerv = unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32);
 
 /// `ALC_FREQUENCY`: run the device at the mixer's rate, so the device does
 /// not resample the stream it is given.
@@ -47,6 +48,9 @@ const AL_VERSION: i32 = 0xB002;
 /// `alcGetString(NULL, ALC_DEVICE_SPECIFIER)`: the names `alcOpenDevice`
 /// accepts. OpenAL Soft prefixes every one with "OpenAL Soft on ".
 const ALC_DEVICE_SPECIFIER: i32 = 0x1005;
+/// `ALC_CONNECTED`: 0 once the hardware behind an open device has gone away
+/// (a suspended laptop, an unplugged headset).
+const ALC_CONNECTED: i32 = 0x0313;
 /// `ALC_ALL_DEVICES_SPECIFIER`, the full list when `ALC_ENUMERATE_ALL_EXT`
 /// is present.
 const ALC_ALL_DEVICES_SPECIFIER: i32 = 0x1013;
@@ -87,6 +91,7 @@ struct Api {
     al_source_queue_buffers: AlSourceQueueBuffers,
     al_source_unqueue_buffers: AlSourceUnqueueBuffers,
     al_get_string: AlGetString,
+    alc_get_integer: AlcGetIntegerv,
 }
 
 pub struct OpenAl {
@@ -100,6 +105,10 @@ pub struct OpenAl {
     /// Buffers not queued on the source.
     free: Vec<u32>,
     name: String,
+    /// The implementation answered `ALC_CONNECTED` with 1 at open, so the
+    /// query can be trusted to report the device going away later. An
+    /// implementation without the query answers 0 even while playing.
+    tracks_connection: bool,
 }
 
 // The device is opened on the UI thread and then moved to the mixer thread,
@@ -179,6 +188,7 @@ fn api(library: &Library) -> Result<Api, String> {
         al_source_queue_buffers: load(library, "alSourceQueueBuffers")?,
         al_source_unqueue_buffers: load(library, "alSourceUnqueueBuffers")?,
         al_get_string: load(library, "alGetString")?,
+        alc_get_integer: load(library, "alcGetIntegerv")?,
     })
 }
 
@@ -258,6 +268,11 @@ impl OpenAl {
             }
             (device, context)
         };
+        let mut connected = 0i32;
+        let tracks_connection = unsafe {
+            (api.alc_get_integer)(device, ALC_CONNECTED, 1, &mut connected);
+            connected != 0
+        };
         let mut source = 0u32;
         let mut buffers = vec![0u32; BUFFERS];
         unsafe {
@@ -305,7 +320,19 @@ impl OpenAl {
             buffers,
             free,
             name,
+            tracks_connection,
         })
+    }
+
+    /// `ALC_CONNECTED`: OpenAL Soft clears it when the device behind the
+    /// context disappears, and the context never produces sound again, so the
+    /// mixer is told to replace it instead of writing into a dead stream.
+    fn connected(&self) -> bool {
+        let mut value = 0i32;
+        unsafe {
+            (self.api.alc_get_integer)(self.device, ALC_CONNECTED, 1, &mut value);
+        }
+        value != 0
     }
 
     /// Requeue buffers the device has finished with.
@@ -339,6 +366,9 @@ impl Output for OpenAl {
     }
 
     fn write(&mut self, samples: &[i16]) -> bool {
+        if self.tracks_connection && !self.connected() {
+            return false;
+        }
         self.recycle();
         if self.free.is_empty() {
             // The queue is full: wait for the block that is playing now. A
