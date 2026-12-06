@@ -1178,6 +1178,7 @@ fn panel(ui: Ui, row: i32) -> Rect {
     )
 }
 
+
 fn gui_scale_value(assets: &Assets, settings: &Settings) -> String {
     if settings.gui_scale <= 0 {
         assets.text("options.guiScale.auto")
@@ -1229,30 +1230,32 @@ pub fn video_widgets(assets: &Assets, ui: Ui, settings: &Settings, tab: usize) -
 
     match tab {
         0 => {
+            // Two half-width columns on the same 25 px row pitch as the other
+            // menus: GUI Scale | Max Framerate, then VSync | Debug.
+            let top = VIDEO_TOP;
+            let row = top + ROW_HEIGHT;
             widgets.cycle(
-                panel(ui, 0),
+                at(left_column(ui), top),
                 assets.text("options.guiScale"),
                 gui_scale_value(assets, settings),
                 0,
             );
             let fps_value = (settings.max_fps.clamp(10, MAX_FPS_UNLIMITED) - 10) as f32 / 250.0;
-            widgets.slider(panel(ui, 1), framerate_label(assets, settings), fps_value, 1);
+            widgets.slider(
+                at(right_column(ui), top),
+                framerate_label(assets, settings),
+                fps_value,
+                1,
+            );
             widgets.cycle(
-                panel(ui, 2),
+                at(left_column(ui), row),
                 assets.text("options.vsync"),
                 settings.vsync_label(assets),
                 2,
             );
-            // A half-width toggle under the full-width rows, so the General
-            // section keeps its shape. It applies at once, like the frame
-            // chart it turns on.
+            // It applies at once, like the frame chart it turns on.
             widgets.cycle(
-                Rect::new(
-                    ui.width / 2 - PANEL_WIDTH / 2,
-                    VIDEO_TOP + 3 * ROW_HEIGHT,
-                    150,
-                    20,
-                ),
+                at(right_column(ui), row),
                 "Debug",
                 if settings.debug {
                     assets.text("options.on")
@@ -3090,18 +3093,19 @@ mod tests {
             ),
             Action::Done
         );
-        // Max Framerate is the second row of the General page.
-        let slider = (ui.width / 2, VIDEO_TOP + 25 + 10);
+        // Max Framerate shares the first General row with GUI Scale, in the
+        // right-hand half-width column.
+        let slider = (ui.width / 2 + 80, VIDEO_TOP + 10);
         match click_video(&assets, ui, slider, &settings, 0, &mut no_focus()) {
             Action::MaxFps(fps) => assert!(fps >= 10 && fps <= 260),
             other => panic!("expected a frame-rate change, got {other:?}"),
         }
-        // Debug is the half-width toggle below VSync, on the General tab.
+        // Debug is the right-hand cell of VSync's row on the General tab.
         assert_eq!(
             click_video(
                 &assets,
                 ui,
-                (ui.width / 2 - 120, VIDEO_TOP + 3 * 25 + 10),
+                (ui.width / 2 + 80, VIDEO_TOP + 25 + 10),
                 &settings,
                 0,
                 &mut no_focus()
@@ -3113,7 +3117,7 @@ mod tests {
             click_video(
                 &assets,
                 ui,
-                (ui.width / 2 - 120, VIDEO_TOP + 3 * 25 + 10),
+                (ui.width / 2 + 80, VIDEO_TOP + 25 + 10),
                 &settings,
                 1,
                 &mut no_focus()

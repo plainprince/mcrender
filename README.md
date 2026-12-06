@@ -184,14 +184,14 @@ disabledBackends:     # comma-separated backends that failed to start
   still empty.
 * `Video Settings...` is a custom Sodium-style page instead of vanilla's
   immediate-apply rows: two tabs (`General`, `Graphics`) in the Create New
-  World tab strip and the full-width controls below them. `Apply` and `Done`
+  World tab strip and the controls below them. `Apply` and `Done`
   sit together in the footer. Values are staged in a copy of the settings and only written
   when the page is applied; `Esc` discards the staged values. `Apply` keeps
   the page open, while `Done` applies and closes it.
-* `General` has GUI Scale, Max Framerate and VSync, plus a half-width
-  `Debug` toggle (the `--debug` overlay) on the row below them so it applies
-  at once instead of waiting for `Apply`. `Graphics` cycles the
-  backend, with every OpenGL generation listed separately (`OpenGL 4.6`, `3.3`,
+* `General` pairs GUI Scale | Max Framerate and VSync | Debug as two 150 px
+  columns (the same left/right cells the other menus use); `Debug`, the
+  `--debug` overlay toggle, applies at once instead of waiting for `Apply`.
+  `Graphics` cycles the backend at full width, with every OpenGL generation listed separately (`OpenGL 4.6`, `3.3`,
   `2.1`, and `1.x (fixed)`), so the fixed-function path is opt-in and never
   hides behind a generic "OpenGL" entry. The FOV slider lives on Options and
   stores vanilla's in-game camera FOV; it never changes the menu backdrop,
