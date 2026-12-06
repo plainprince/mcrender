@@ -59,7 +59,7 @@ const PANORAMA_VERSIONS: [&str; 2] = ["1.20.1", "1.21.1"];
 /// The widget art moved out of 1.20.1's `gui/widgets.png` and `gui/slider.png`
 /// sheets into one file per sprite under `gui/sprites/`; the pack screen's
 /// arrows are `gui/sprites/transferable_list/`, one 32x32 cell each.
-const JAR_FILES: [&str; 46] = [
+const JAR_FILES: [&str; 48] = [
     "textures/font/ascii.png",
     "textures/font/accented.png",
     "textures/font/nonlatin_european.png",
@@ -89,6 +89,10 @@ const JAR_FILES: [&str; 46] = [
     // superflat layer and preset rows, and the block/item sprites fill them.
     "textures/gui/sprites/container/slot.png",
     "textures/block/grass_block_side.png",
+    // The cubes in the layer, preset and data-pack rows need each block's top
+    // sprite as well.
+    "textures/block/grass_block_top.png",
+    "textures/block/sandstone_top.png",
     "textures/block/dirt.png",
     "textures/block/bedrock.png",
     "textures/block/stone.png",
@@ -128,7 +132,7 @@ const FONT_OBJECTS: [&str; 4] = [
 
 /// Titles likely to be present on disk after a normal start. If any is
 /// missing, the boot screen downloads (or repairs) the whole set.
-const REQUIRED: [&str; 38] = [
+const REQUIRED: [&str; 40] = [
     "assets/minecraft/textures/font/ascii.png",
     "assets/minecraft/textures/gui/sprites/widget/button.png",
     "assets/minecraft/textures/gui/sprites/widget/button_highlighted.png",
@@ -157,6 +161,8 @@ const REQUIRED: [&str; 38] = [
     // list. Without them the build downloads (or repairs) the whole set.
     "assets/minecraft/textures/gui/sprites/container/slot.png",
     "assets/minecraft/textures/block/dirt.png",
+    "assets/minecraft/textures/block/grass_block_top.png",
+    "assets/minecraft/textures/block/sandstone_top.png",
     "assets/minecraft/textures/gui/sprites/widget/scroller_background.png",
     "assets/minecraft/textures/gui/sprites/friends/friends.png",
     "assets/minecraft/textures/gui/sprites/icon/language.png",

@@ -32,7 +32,7 @@
 
 use std::sync::Arc;
 
-use crate::assets::{Assets, Texture};
+use crate::assets::Assets;
 use crate::gfx::{Filter, Frame, Painter, PanoramaFaces};
 use crate::gui::menu::{self, Action, ScreenId};
 use crate::gui::panorama::Panorama;
@@ -757,6 +757,72 @@ fn draw_plain_underlined(
     painter.fill(&assets.white, Rect::new(x - 1, y + 8, width + 1, 1), color);
 }
 
+/// The icon a `block.minecraft.*` / `item.minecraft.*` key renders as. Blocks
+/// are cubes, `ItemRenderer` draws them through the GUI item transform; the rest
+/// are the flat sprite.
+enum ItemIcon {
+    Block {
+        top: &'static str,
+        side: &'static str,
+        /// Tint for the top face. `textures/block/grass_block_top` is greyscale
+        /// and `BlockColors` multiplies it by the grass colour; with no level
+        /// and no position that is `GrassColor.getDefaultColor()`, the grass
+        /// colormap's centre pixel.
+        tint: u32,
+    },
+    Sprite(&'static str),
+}
+
+impl ItemIcon {
+    /// Texture of the face a preset's or layer row's slot shows.
+    fn textures(&self) -> Option<(&'static str, &'static str, u32)> {
+        match self {
+            Self::Block { top, side, tint } => Some((top, side, *tint)),
+            Self::Sprite(_) => None,
+        }
+    }
+}
+
+/// Texture of a `block.minecraft.*` / `item.minecraft.*` key. Every full cube
+/// renders as an isometric cube; `short_grass` (a cross model) and `barrier`
+/// stay flat.
+fn item_icon(item: &str) -> Option<ItemIcon> {
+    use ItemIcon::{Block, Sprite};
+    let cube = |block: &'static str| Block {
+        top: block,
+        side: block,
+        tint: WHITE,
+    };
+    Some(match item {
+        "block.minecraft.grass_block" | "item.minecraft.grass_block" => Block {
+            top: "textures/block/grass_block_top.png",
+            side: "textures/block/grass_block_side.png",
+            tint: 0xFF7C_BD6B,
+        },
+        "block.minecraft.dirt" => cube("textures/block/dirt.png"),
+        "block.minecraft.bedrock" => cube("textures/block/bedrock.png"),
+        "block.minecraft.stone" | "item.minecraft.stone" => cube("textures/block/stone.png"),
+        "block.minecraft.deepslate" => cube("textures/block/deepslate.png"),
+        "block.minecraft.gravel" => cube("textures/block/gravel.png"),
+        "block.minecraft.water" => cube("textures/block/water_still.png"),
+        "block.minecraft.snow" | "item.minecraft.snow" => cube("textures/block/snow.png"),
+        "block.minecraft.sandstone" => Block {
+            top: "textures/block/sandstone_top.png",
+            side: "textures/block/sandstone.png",
+            tint: WHITE,
+        },
+        "block.minecraft.sand" | "item.minecraft.sand" => cube("textures/block/sand.png"),
+        "block.minecraft.cobblestone" => cube("textures/block/cobblestone.png"),
+        "item.minecraft.water_bucket" => Sprite("textures/item/water_bucket.png"),
+        "item.minecraft.short_grass" => Sprite("textures/block/short_grass.png"),
+        "item.minecraft.feather" => Sprite("textures/item/feather.png"),
+        "item.minecraft.redstone" => Sprite("textures/item/redstone.png"),
+        "item.minecraft.barrier" => Sprite("textures/item/barrier.png"),
+        // `minecraft:air` has no icon; the empty slot frame is the whole row.
+        _ => return None,
+    })
+}
+
 /// `PresetFlatWorldScreen.SLOT_SPRITE` and the detail rows draw an 18x18
 /// `container/slot` frame at `origin + 1` and the item itself at
 /// `origin + 2`, 16 px square.
@@ -773,7 +839,26 @@ fn draw_item_slot(painter: &mut Painter, assets: &Assets, origin: Rect, item: &s
             Filter::Nearest,
         );
     }
-    let Some(texture) = item_texture(assets, item) else {
+    draw_item_icon(
+        painter,
+        assets,
+        Rect::new(origin.x + 2, origin.y + 2, 16, 16),
+        item,
+    );
+}
+
+fn draw_item_icon(painter: &mut Painter, assets: &Assets, rect: Rect, item: &str) {
+    let Some(icon) = item_icon(item) else {
+        return;
+    };
+    if let Some((top, side, tint)) = icon.textures() {
+        draw_block_cube(painter, assets, rect, top, side, tint);
+        return;
+    }
+    let ItemIcon::Sprite(path) = icon else {
+        return;
+    };
+    let Some(texture) = assets.textures.texture(path) else {
         return;
     };
     // Animated sprites (water) stack their frames vertically; the item pass
@@ -782,42 +867,83 @@ fn draw_item_slot(painter: &mut Painter, assets: &Assets, origin: Rect, item: &s
     let src_h = texture.height.min(16) as f32;
     painter.rect(
         &texture,
-        Rect::new(origin.x + 2, origin.y + 2, 16, 16),
+        rect,
         [0.0, 0.0, src_w, src_h],
         WHITE,
         Filter::Nearest,
     );
 }
 
-/// Texture path of a `block.minecraft.*` / `item.minecraft.*` key. Blocks show
-/// their side sprite: the draw list has no 3D item pass, so the whole cube
-/// becomes the face the player sees most.
-fn item_texture(assets: &Assets, item: &str) -> Option<Arc<Texture>> {
-    let path = match item {
-        "block.minecraft.grass_block" => "textures/block/grass_block_side.png",
-        "block.minecraft.dirt" => "textures/block/dirt.png",
-        "block.minecraft.bedrock" => "textures/block/bedrock.png",
-        "block.minecraft.stone" => "textures/block/stone.png",
-        "block.minecraft.deepslate" => "textures/block/deepslate.png",
-        "block.minecraft.gravel" => "textures/block/gravel.png",
-        "block.minecraft.water" => "textures/block/water_still.png",
-        "block.minecraft.snow" => "textures/block/snow.png",
-        "block.minecraft.sandstone" => "textures/block/sandstone.png",
-        "block.minecraft.sand" => "textures/block/sand.png",
-        "block.minecraft.cobblestone" => "textures/block/cobblestone.png",
-        "item.minecraft.grass_block" => "textures/block/grass_block_side.png",
-        "item.minecraft.stone" => "textures/block/stone.png",
-        "item.minecraft.snow" => "textures/block/snow.png",
-        "item.minecraft.sand" => "textures/block/sand.png",
-        "item.minecraft.water_bucket" => "textures/item/water_bucket.png",
-        "item.minecraft.short_grass" => "textures/block/short_grass.png",
-        "item.minecraft.feather" => "textures/item/feather.png",
-        "item.minecraft.redstone" => "textures/item/redstone.png",
-        "item.minecraft.barrier" => "textures/item/barrier.png",
-        // `minecraft:air` has no icon; the empty slot frame is the whole row.
-        _ => return None,
+/// A block item in the GUI: the item transform tilts the model so the top face
+/// reads as a rhombus across the upper half of the icon and the two sides fill
+/// the lower half. `ItemRenderer` renders items with diffuse lighting off, so
+/// all three faces keep the sprite's own colours.
+fn draw_block_cube(
+    painter: &mut Painter,
+    assets: &Assets,
+    rect: Rect,
+    top: &'static str,
+    side: &'static str,
+    tint: u32,
+) {
+    let (Some(top_texture), Some(side_texture)) = (
+        assets.textures.texture(top),
+        assets.textures.texture(side),
+    ) else {
+        return;
     };
-    assets.textures.texture(path)
+    let unit = rect.w as f32 / 16.0;
+    let px = |u: f32| rect.x as f32 + u * unit;
+    let py = |v: f32| rect.y as f32 + v * unit;
+    // Animated sprites stack their frames vertically; the item pass shows the
+    // first 16x16 frame, so the UVs stop there instead of stretching the stack
+    // over one face.
+    let uv = [
+        [0.0, 0.0],
+        [16.0 / top_texture.width as f32, 0.0],
+        [16.0 / top_texture.width as f32, 16.0 / top_texture.height as f32],
+        [0.0, 16.0 / top_texture.height as f32],
+    ];
+    // Top face.
+    painter.textured(
+        &top_texture,
+        [
+            [px(0.0), py(4.0)],
+            [px(8.0), py(0.0)],
+            [px(16.0), py(4.0)],
+            [px(8.0), py(8.0)],
+        ],
+        uv,
+        tint,
+        Filter::Nearest,
+    );
+    let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    // Left side.
+    painter.textured(
+        &side_texture,
+        [
+            [px(0.0), py(4.0)],
+            [px(8.0), py(8.0)],
+            [px(8.0), py(16.0)],
+            [px(0.0), py(12.0)],
+        ],
+        uv,
+        WHITE,
+        Filter::Nearest,
+    );
+    // Right side.
+    painter.textured(
+        &side_texture,
+        [
+            [px(8.0), py(8.0)],
+            [px(16.0), py(4.0)],
+            [px(16.0), py(12.0)],
+            [px(8.0), py(16.0)],
+        ],
+        uv,
+        WHITE,
+        Filter::Nearest,
+    );
 }
 
 /// `AbstractScrollArea.scrollerHeight`: `height * height / contentHeight`
@@ -873,6 +999,76 @@ fn draw_scrollbar(
 
 fn scroll_by(scroll: &mut i32, direction: f32, max: i32) {
     *scroll = (*scroll - direction.signum() as i32 * SCROLL_STEP).clamp(0, max);
+}
+
+/// `AbstractScrollArea.scrolling`: set while a list's scrollbar thumb is held,
+/// with the pointer's last position so a drag can scale its movement.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollDrag {
+    pub active: bool,
+    pub y: f64,
+}
+
+/// `AbstractScrollArea.isOverScrollbar`: the 6 px track that
+/// `getScrollbarPosition` puts eight pixels right of the rows.
+pub fn scrollbar_at(list: Rect, row_right: i32, content: i32, mouse: (i32, i32)) -> bool {
+    if content <= list.h || list.h <= 8 {
+        return false;
+    }
+    let x = row_right + 8;
+    mouse.0 >= x
+        && mouse.0 <= x + 6
+        && mouse.1 >= list.y
+        && mouse.1 < list.y + list.h
+}
+
+/// `AbstractScrollArea.mouseDragged`: a drag that leaves the list jumps to the
+/// matching end, and inside it the scroll follows the pointer by as many pixels
+/// of content as one pixel of track covers.
+pub fn drag_scroll(
+    scroll: &mut i32,
+    drag: &mut ScrollDrag,
+    list: Rect,
+    content: i32,
+    mouse_y: f64,
+) {
+    if !drag.active {
+        return;
+    }
+    let max = (content - list.h).max(0);
+    if max == 0 {
+        drag.active = false;
+        return;
+    }
+    if mouse_y < list.y as f64 {
+        *scroll = 0;
+    } else if mouse_y > (list.y + list.h) as f64 {
+        *scroll = max;
+    } else {
+        let thumb = scrollbar_height(list.h, content);
+        let travel = (list.h - thumb).max(1) as f64;
+        let scale = (max as f64 / travel).max(1.0);
+        let next = *scroll as f64 + (mouse_y - drag.y) * scale;
+        *scroll = next.clamp(0.0, max as f64) as i32;
+    }
+    drag.y = mouse_y;
+}
+
+/// `AbstractScrollArea.onRelease`: dropping the button ends any thumb drag.
+pub fn release_scroll_drags(
+    customize: &mut CustomizeState,
+    presets: &mut PresetsState,
+    rules: &mut GameRulesState,
+    experiments: &mut ExperimentsState,
+    data_packs: &mut DataPacksState,
+) {
+    customize.layer_drag.active = false;
+    customize.biome_drag.active = false;
+    presets.drag.active = false;
+    rules.drag.active = false;
+    experiments.drag.active = false;
+    data_packs.available_drag.active = false;
+    data_packs.selected_drag.active = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,10 +1201,10 @@ pub struct CustomizeState {
     pub biome: usize,
     pub biome_search: String,
     pub biome_scroll: i32,
-    /// Set while the biome list's scrollbar thumb is held, like
+    /// Set while a list's scrollbar thumb is held, like
     /// `AbstractScrollArea.scrolling`.
-    pub biome_scrolling: bool,
-    pub biome_drag_y: f64,
+    pub layer_drag: ScrollDrag,
+    pub biome_drag: ScrollDrag,
 }
 
 impl Default for CustomizeState {
@@ -1023,8 +1219,8 @@ impl Default for CustomizeState {
                 .unwrap_or(0),
             biome_search: String::new(),
             biome_scroll: 0,
-            biome_scrolling: false,
-            biome_drag_y: 0.0,
+            layer_drag: ScrollDrag::default(),
+            biome_drag: ScrollDrag::default(),
         }
     }
 }
@@ -1129,12 +1325,23 @@ pub fn initial_biome_scroll(ui: Ui) -> i32 {
     }
 }
 
-/// `getScrollbarPosition` for the biome list: eight pixels right of the 220 px
-/// rows, not at the edge of the full-width container.
-fn biome_scrollbar_rect(assets: &Assets, ui: Ui, state: &CustomizeState) -> Option<Rect> {
-    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
-    (max_biome_scroll(ui, assets, state) > 0)
-        .then(|| Rect::new(customize_row_x(ui) + CUSTOMIZE_ROW_WIDTH + 8, list.y, 6, list.h))
+fn layer_content(state: &CustomizeState) -> i32 {
+    FIRST_ENTRY + CUSTOMIZE_HEADER_ROW + state.layers.len() as i32 * CUSTOMIZE_LAYER_ROW
+}
+
+fn biome_content(assets: &Assets, state: &CustomizeState) -> i32 {
+    FIRST_ENTRY + filtered_biomes(assets, state).len() as i32 * CUSTOMIZE_BIOME_ROW
+}
+
+/// Both editors are `AbstractSelectionList`s, so their scrollbars sit eight
+/// pixels right of the 220 px rows rather than at the container's edge.
+pub fn layer_scrollbar_at(ui: Ui, state: &CustomizeState, mouse: (i32, i32)) -> bool {
+    scrollbar_at(
+        customize_list_rect(ui, CustomizeKind::Flat),
+        customize_row_x(ui) + CUSTOMIZE_ROW_WIDTH,
+        layer_content(state),
+        mouse,
+    )
 }
 
 pub fn biome_scrollbar_at(
@@ -1143,37 +1350,44 @@ pub fn biome_scrollbar_at(
     state: &CustomizeState,
     mouse: (i32, i32),
 ) -> bool {
-    biome_scrollbar_rect(assets, ui, state).is_some_and(|bar| {
-        mouse.0 >= bar.x && mouse.0 <= bar.x + bar.w && mouse.1 >= bar.y && mouse.1 < bar.y + bar.h
-    })
+    scrollbar_at(
+        customize_list_rect(ui, CustomizeKind::SingleBiome),
+        customize_row_x(ui) + CUSTOMIZE_ROW_WIDTH,
+        biome_content(assets, state),
+        mouse,
+    )
 }
 
-/// `AbstractScrollArea.mouseDragged` for the biome list: a drag above or below
-/// the list jumps to the ends, and inside it the scroll follows the pointer
-/// scaled by how much content a pixel of track covers.
-pub fn drag_biome(assets: &Assets, ui: Ui, state: &mut CustomizeState, mouse_y: f64) {
-    if !state.biome_scrolling {
-        return;
+/// `AbstractScrollArea.mouseDragged` for the editor's list.
+pub fn drag_customize(
+    assets: &Assets,
+    ui: Ui,
+    kind: CustomizeKind,
+    state: &mut CustomizeState,
+    mouse_y: f64,
+) {
+    match kind {
+        CustomizeKind::Flat => {
+            let content = layer_content(state);
+            drag_scroll(
+                &mut state.layer_scroll,
+                &mut state.layer_drag,
+                customize_list_rect(ui, CustomizeKind::Flat),
+                content,
+                mouse_y,
+            )
+        }
+        CustomizeKind::SingleBiome => {
+            let content = biome_content(assets, state);
+            drag_scroll(
+                &mut state.biome_scroll,
+                &mut state.biome_drag,
+                customize_list_rect(ui, CustomizeKind::SingleBiome),
+                content,
+                mouse_y,
+            )
+        }
     }
-    let list = customize_list_rect(ui, CustomizeKind::SingleBiome);
-    let max = max_biome_scroll(ui, assets, state);
-    if max == 0 {
-        state.biome_scrolling = false;
-        return;
-    }
-    if mouse_y < list.y as f64 {
-        state.biome_scroll = 0;
-    } else if mouse_y > (list.y + list.h) as f64 {
-        state.biome_scroll = max;
-    } else {
-        let content = FIRST_ENTRY + filtered_biomes(assets, state).len() as i32 * CUSTOMIZE_BIOME_ROW;
-        let thumb = scrollbar_height(list.h, content);
-        let travel = (list.h - thumb).max(1) as f64;
-        let scale = (max as f64 / travel).max(1.0);
-        let next = state.biome_scroll as f64 + (mouse_y - state.biome_drag_y) * scale;
-        state.biome_scroll = next.clamp(0.0, max as f64) as i32;
-    }
-    state.biome_drag_y = mouse_y;
 }
 
 fn biome_at(assets: &Assets, ui: Ui, state: &CustomizeState, mouse: (i32, i32)) -> Option<usize> {
@@ -1543,6 +1757,16 @@ pub fn click_customize(
     }
     match kind {
         CustomizeKind::Flat => {
+            // A press on the 6 px track starts a thumb drag, like every other
+            // list's scrollbar.
+            if layer_scrollbar_at(ui, state, mouse) {
+                *focus = None;
+                state.layer_drag = ScrollDrag {
+                    active: true,
+                    y: mouse.1 as f64,
+                };
+                return Action::None;
+            }
             if let Some(index) = layer_at(ui, state, mouse) {
                 state.selected_layer = Some(index);
                 *focus = None;
@@ -1554,8 +1778,10 @@ pub fn click_customize(
             // list's.
             if biome_scrollbar_at(assets, ui, state, mouse) {
                 *focus = None;
-                state.biome_scrolling = true;
-                state.biome_drag_y = mouse.1 as f64;
+                state.biome_drag = ScrollDrag {
+                    active: true,
+                    y: mouse.1 as f64,
+                };
                 return Action::None;
             }
             if let Some(biome) = biome_at(assets, ui, state, mouse) {
@@ -1724,6 +1950,7 @@ pub const FLAT_PRESETS: [FlatPreset; 9] = [
 pub struct PresetsState {
     pub selected: Option<usize>,
     pub scroll: i32,
+    pub drag: ScrollDrag,
     /// `AbstractSelectionList.isFocused`: the selected row's border is white
     /// while the list owns the focus, grey once the export box is clicked.
     pub list_focused: bool,
@@ -1996,6 +2223,14 @@ pub fn click_presets(
             _ => Action::None,
         };
     }
+    if presets_scrollbar_at(ui, mouse) {
+        *focus = None;
+        state.drag = ScrollDrag {
+            active: true,
+            y: mouse.1 as f64,
+        };
+        return Action::None;
+    }
     if let Some(index) = preset_at(ui, state, mouse) {
         state.selected = Some(index);
         state.export = preset_export(&FLAT_PRESETS[index]);
@@ -2016,6 +2251,25 @@ pub fn click_presets(
         *focus = None;
     }
     Action::None
+}
+
+pub fn presets_scrollbar_at(ui: Ui, mouse: (i32, i32)) -> bool {
+    scrollbar_at(
+        presets_list_rect(ui),
+        customize_row_x(ui) + CUSTOMIZE_ROW_WIDTH,
+        FIRST_ENTRY + FLAT_PRESETS.len() as i32 * PRESETS_ROW,
+        mouse,
+    )
+}
+
+pub fn drag_presets(ui: Ui, state: &mut PresetsState, mouse_y: f64) {
+    drag_scroll(
+        &mut state.scroll,
+        &mut state.drag,
+        presets_list_rect(ui),
+        FIRST_ENTRY + FLAT_PRESETS.len() as i32 * PRESETS_ROW,
+        mouse_y,
+    );
 }
 
 pub fn scroll_presets(ui: Ui, state: &mut PresetsState, direction: f32) -> bool {
@@ -2039,7 +2293,7 @@ fn rule_row_x(ui: Ui) -> i32 {
     ui.width / 2 - RULES_ROW_WIDTH / 2
 }
 
-/// `gamerule.category.*`, in the order the screen groups them.
+/// `gamerule.category.*`, in `GameRuleCategory.SORT_ORDER` order.
 pub const GAME_RULE_CATEGORIES: [&str; 7] = [
     "gamerule.category.player",
     "gamerule.category.mobs",
@@ -2050,130 +2304,313 @@ pub const GAME_RULE_CATEGORIES: [&str; 7] = [
     "gamerule.category.misc",
 ];
 
-#[derive(Clone, Copy, Debug)]
-pub struct GameRuleDef {
-    pub category: usize,
-    /// `gamerule.*` label key; the description is the same key plus
-    /// `.description`.
-    pub key: &'static str,
-    pub default: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameRuleKind {
+    Bool(bool),
+    /// `GameRules.registerInteger`: the default plus the range an entry
+    /// accepts. The two-argument helper leaves the ceiling unbounded.
+    Int { default: i32, min: i32, max: i32 },
 }
 
-/// The boolean rules 26.3 ships, with their defaults. The numeric rules
-/// (`randomTickSpeed`, `spawnRadius`, ...) need an `EditBox` per row and are
-/// not part of this pass.
-pub const GAME_RULES: [GameRuleDef; 19] = [
+#[derive(Clone, Copy, Debug)]
+pub struct GameRuleDef {
+    /// 26.3's registry id. `RuleList` sorts a category's rules by it.
+    pub id: &'static str,
+    /// Index into [`GAME_RULE_CATEGORIES`].
+    pub category: usize,
+    /// `gamerule.*` label key. 26.3 derives `gamerule.minecraft.<id>` from the
+    /// registry, and the shipped English names for the rules that predate the
+    /// rename still live under their original keys, which is what the game
+    /// prints.
+    pub key: &'static str,
+    pub kind: GameRuleKind,
+}
+
+const fn boolean(id: &'static str, category: usize, key: &'static str, default: bool) -> GameRuleDef {
     GameRuleDef {
-        category: 0,
-        key: "gamerule.doImmediateRespawn",
-        default: false,
-    },
+        id,
+        category,
+        key,
+        kind: GameRuleKind::Bool(default),
+    }
+}
+
+const fn integer(
+    id: &'static str,
+    category: usize,
+    key: &'static str,
+    default: i32,
+    min: i32,
+) -> GameRuleDef {
     GameRuleDef {
-        category: 0,
-        key: "gamerule.keepInventory",
-        default: false,
-    },
+        id,
+        category,
+        key,
+        kind: GameRuleKind::Int {
+            default,
+            min,
+            max: i32::MAX,
+        },
+    }
+}
+
+const fn ranged(
+    id: &'static str,
+    category: usize,
+    key: &'static str,
+    default: i32,
+    min: i32,
+    max: i32,
+) -> GameRuleDef {
     GameRuleDef {
-        category: 0,
-        key: "gamerule.naturalRegeneration",
-        default: true,
-    },
-    GameRuleDef {
-        category: 0,
-        key: "gamerule.showDeathMessages",
-        default: true,
-    },
-    GameRuleDef {
-        category: 1,
-        key: "gamerule.doMobLoot",
-        default: true,
-    },
-    GameRuleDef {
-        category: 1,
-        key: "gamerule.doMobSpawning",
-        default: true,
-    },
-    GameRuleDef {
-        category: 1,
-        key: "gamerule.forgiveDeadPlayers",
-        default: true,
-    },
-    GameRuleDef {
-        category: 1,
-        key: "gamerule.mobGriefing",
-        default: true,
-    },
-    GameRuleDef {
-        category: 2,
-        key: "gamerule.doPatrolSpawning",
-        default: true,
-    },
-    GameRuleDef {
-        category: 2,
-        key: "gamerule.doTraderSpawning",
-        default: true,
-    },
-    GameRuleDef {
-        category: 2,
-        key: "gamerule.doWardenSpawning",
-        default: true,
-    },
-    GameRuleDef {
-        category: 3,
-        key: "gamerule.doEntityDrops",
-        default: true,
-    },
-    GameRuleDef {
-        category: 3,
-        key: "gamerule.doTileDrops",
-        default: true,
-    },
-    GameRuleDef {
-        category: 4,
-        key: "gamerule.doDaylightCycle",
-        default: true,
-    },
-    GameRuleDef {
-        category: 4,
-        key: "gamerule.doFireTick",
-        default: true,
-    },
-    GameRuleDef {
-        category: 4,
-        key: "gamerule.doWeatherCycle",
-        default: true,
-    },
-    GameRuleDef {
-        category: 5,
-        key: "gamerule.announceAdvancements",
-        default: true,
-    },
-    GameRuleDef {
-        category: 5,
-        key: "gamerule.commandBlockOutput",
-        default: true,
-    },
-    GameRuleDef {
-        category: 6,
-        key: "gamerule.pvp",
-        default: true,
-    },
+        id,
+        category,
+        key,
+        kind: GameRuleKind::Int { default, min, max },
+    }
+}
+
+/// Every rule `GameRules`' static block registers in 26.3, in the order
+/// `RuleList.populateChildren` shows them: categories in `SORT_ORDER`, each
+/// category's rules sorted by registry id.
+pub const GAME_RULES: [GameRuleDef; 59] = [
+    boolean("drowning_damage", 0, "gamerule.drowningDamage", true),
+    boolean(
+        "elytra_movement_check",
+        0,
+        "gamerule.minecraft.elytra_movement_check",
+        true,
+    ),
+    boolean(
+        "ender_pearls_vanish_on_death",
+        0,
+        "gamerule.enderPearlsVanishOnDeath",
+        true,
+    ),
+    boolean("fall_damage", 0, "gamerule.fallDamage", true),
+    boolean("fire_damage", 0, "gamerule.fireDamage", true),
+    boolean("freeze_damage", 0, "gamerule.freezeDamage", true),
+    boolean("immediate_respawn", 0, "gamerule.doImmediateRespawn", false),
+    boolean("keep_inventory", 0, "gamerule.keepInventory", false),
+    boolean("limited_crafting", 0, "gamerule.doLimitedCrafting", false),
+    boolean("locator_bar", 0, "gamerule.locatorBar", true),
+    boolean(
+        "natural_health_regeneration",
+        0,
+        "gamerule.naturalRegeneration",
+        true,
+    ),
+    boolean(
+        "player_movement_check",
+        0,
+        "gamerule.minecraft.player_movement_check",
+        true,
+    ),
+    integer(
+        "players_nether_portal_creative_delay",
+        0,
+        "gamerule.playersNetherPortalCreativeDelay",
+        0,
+        0,
+    ),
+    integer(
+        "players_nether_portal_default_delay",
+        0,
+        "gamerule.playersNetherPortalDefaultDelay",
+        80,
+        0,
+    ),
+    integer(
+        "players_sleeping_percentage",
+        0,
+        "gamerule.playersSleepingPercentage",
+        100,
+        0,
+    ),
+    boolean("pvp", 0, "gamerule.pvp", true),
+    integer("respawn_radius", 0, "gamerule.spawnRadius", 10, 0),
+    boolean(
+        "spectators_generate_chunks",
+        0,
+        "gamerule.spectatorsGenerateChunks",
+        true,
+    ),
+    boolean(
+        "forgive_dead_players",
+        1,
+        "gamerule.forgiveDeadPlayers",
+        true,
+    ),
+    integer("max_entity_cramming", 1, "gamerule.maxEntityCramming", 24, 0),
+    boolean("mob_griefing", 1, "gamerule.mobGriefing", true),
+    boolean("raids", 1, "gamerule.minecraft.raids", true),
+    boolean("universal_anger", 1, "gamerule.universalAnger", false),
+    boolean("spawn_mobs", 2, "gamerule.doMobSpawning", true),
+    boolean("spawn_monsters", 2, "gamerule.spawnMonsters", true),
+    boolean("spawn_patrols", 2, "gamerule.doPatrolSpawning", true),
+    boolean("spawn_phantoms", 2, "gamerule.doInsomnia", true),
+    boolean(
+        "spawn_wandering_traders",
+        2,
+        "gamerule.doTraderSpawning",
+        true,
+    ),
+    boolean("spawn_wardens", 2, "gamerule.doWardenSpawning", true),
+    boolean("block_drops", 3, "gamerule.doTileDrops", true),
+    boolean(
+        "block_explosion_drop_decay",
+        3,
+        "gamerule.blockExplosionDropDecay",
+        true,
+    ),
+    boolean("entity_drops", 3, "gamerule.doEntityDrops", true),
+    boolean("mob_drops", 3, "gamerule.doMobLoot", true),
+    boolean(
+        "mob_explosion_drop_decay",
+        3,
+        "gamerule.mobExplosionDropDecay",
+        true,
+    ),
+    boolean(
+        "projectiles_can_break_blocks",
+        3,
+        "gamerule.projectilesCanBreakBlocks",
+        true,
+    ),
+    boolean(
+        "tnt_explosion_drop_decay",
+        3,
+        "gamerule.tntExplosionDropDecay",
+        false,
+    ),
+    boolean("advance_time", 4, "gamerule.doDaylightCycle", true),
+    boolean("advance_weather", 4, "gamerule.doWeatherCycle", true),
+    integer(
+        "fire_spread_radius_around_player",
+        4,
+        "gamerule.minecraft.fire_spread_radius_around_player",
+        128,
+        1,
+    ),
+    boolean(
+        "lava_source_conversion",
+        4,
+        "gamerule.lavaSourceConversion",
+        false,
+    ),
+    ranged(
+        "max_snow_accumulation_height",
+        4,
+        "gamerule.snowAccumulationHeight",
+        1,
+        0,
+        8,
+    ),
+    integer("random_tick_speed", 4, "gamerule.randomTickSpeed", 3, 0),
+    boolean("spread_vines", 4, "gamerule.doVinesSpread", true),
+    boolean(
+        "water_source_conversion",
+        4,
+        "gamerule.waterSourceConversion",
+        true,
+    ),
+    boolean(
+        "command_block_output",
+        5,
+        "gamerule.commandBlockOutput",
+        true,
+    ),
+    boolean("log_admin_commands", 5, "gamerule.logAdminCommands", true),
+    boolean(
+        "send_command_feedback",
+        5,
+        "gamerule.sendCommandFeedback",
+        true,
+    ),
+    boolean(
+        "show_advancement_messages",
+        5,
+        "gamerule.announceAdvancements",
+        true,
+    ),
+    boolean("show_death_messages", 5, "gamerule.showDeathMessages", true),
+    boolean(
+        "allow_entering_nether_using_portals",
+        6,
+        "gamerule.allowEnteringNetherUsingPortals",
+        true,
+    ),
+    boolean(
+        "command_blocks_work",
+        6,
+        "gamerule.commandBlocksEnabled",
+        true,
+    ),
+    boolean("global_sound_events", 6, "gamerule.globalSoundEvents", true),
+    integer(
+        "max_block_modifications",
+        6,
+        "gamerule.commandModificationBlockLimit",
+        32768,
+        1,
+    ),
+    integer("max_command_forks", 6, "gamerule.maxCommandForkCount", 65536, 0),
+    integer(
+        "max_command_sequence_length",
+        6,
+        "gamerule.maxCommandChainLength",
+        65536,
+        0,
+    ),
+    ranged(
+        "max_minecart_speed",
+        6,
+        "gamerule.minecartMaxSpeed",
+        8,
+        1,
+        1000,
+    ),
+    boolean("reduced_debug_info", 6, "gamerule.reducedDebugInfo", false),
+    boolean("spawner_blocks_work", 6, "gamerule.spawnerBlocksEnabled", true),
+    boolean("tnt_explodes", 6, "gamerule.tntExplodes", true),
 ];
 
+/// One row's value. Integer rules keep the `EditBox` text exactly as typed, so
+/// an out-of-range entry stays visible (and red) until it is fixed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameRuleValue {
+    Bool(bool),
+    Int(String),
+}
+
+impl GameRuleValue {
+    fn of(rule: &GameRuleDef) -> Self {
+        match rule.kind {
+            GameRuleKind::Bool(default) => Self::Bool(default),
+            GameRuleKind::Int { default, .. } => Self::Int(default.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct GameRulesState {
     /// One value per [`GAME_RULES`] entry, in that order.
-    pub values: Vec<bool>,
+    pub values: Vec<GameRuleValue>,
     pub search: String,
     pub scroll: i32,
+    pub drag: ScrollDrag,
+    /// The integer rule whose `EditBox` owns the keyboard.
+    pub editing: Option<usize>,
 }
 
 impl Default for GameRulesState {
     fn default() -> Self {
         Self {
-            values: GAME_RULES.iter().map(|rule| rule.default).collect(),
+            values: GAME_RULES.iter().map(GameRuleValue::of).collect(),
             search: String::new(),
             scroll: 0,
+            drag: ScrollDrag::default(),
+            editing: None,
         }
     }
 }
@@ -2189,8 +2626,8 @@ pub enum GameRuleRow {
 }
 
 /// `RuleList.populateChildren`: categories in label order, their rules sorted
-/// by label, both filtered by `gui.game_rule.search` matching the category,
-/// the rule label or its description.
+/// by registry id, both filtered by `gui.game_rule.search` matching the
+/// category, the rule label or its description.
 fn visible_game_rule_rows(assets: &Assets, state: &GameRulesState) -> Vec<GameRuleRow> {
     let query = state.search.trim().to_lowercase();
     let mut rows = Vec::new();
@@ -2214,7 +2651,7 @@ fn visible_game_rule_rows(assets: &Assets, state: &GameRulesState) -> Vec<GameRu
             })
             .map(|(index, _)| index)
             .collect();
-        rules.sort_by_key(|index| assets.text(GAME_RULES[*index].key).to_lowercase());
+        rules.sort_by_key(|index| GAME_RULES[*index].id);
         if rules.is_empty() {
             continue;
         }
@@ -2242,8 +2679,12 @@ fn max_game_rules_scroll(ui: Ui, assets: &Assets, state: &GameRulesState) -> i32
     (content - game_rules_list_rect(ui).h).max(0)
 }
 
-/// `BooleanRuleEntry`: the 44x20 cycle is right-aligned 45 px inside the row's
-/// content edge, and only the cycle itself takes the click.
+fn game_rules_content(assets: &Assets, state: &GameRulesState) -> i32 {
+    FIRST_ENTRY + visible_game_rule_rows(assets, state).len() as i32 * RULE_ROW
+}
+
+/// `GameRuleEntry.extractContent`: the 44 px cycle or edit box is right-aligned
+/// 45 px inside the row's content edge, 2 px down the 24 px row.
 fn rule_switch_rect(ui: Ui, row_y: i32) -> Rect {
     Rect::new(
         rule_row_x(ui) + RULES_ROW_WIDTH - CONTENT_PAD - 45,
@@ -2268,6 +2709,72 @@ fn rule_at(assets: &Assets, ui: Ui, state: &GameRulesState, mouse: (i32, i32)) -
         }
     }
     None
+}
+
+pub fn game_rules_scrollbar_at(
+    assets: &Assets,
+    ui: Ui,
+    state: &GameRulesState,
+    mouse: (i32, i32),
+) -> bool {
+    scrollbar_at(
+        game_rules_list_rect(ui),
+        rule_row_x(ui) + RULES_ROW_WIDTH,
+        game_rules_content(assets, state),
+        mouse,
+    )
+}
+
+/// The track beside the rule rows, which `AbstractScrollArea` hands to a drag
+/// on the press itself.
+pub fn drag_game_rules(
+    assets: &Assets,
+    ui: Ui,
+    state: &mut GameRulesState,
+    mouse_y: f64,
+) {
+    let content = game_rules_content(assets, state);
+    drag_scroll(
+        &mut state.scroll,
+        &mut state.drag,
+        game_rules_list_rect(ui),
+        content,
+        mouse_y,
+    );
+}
+
+/// `IntegerRuleEntry`'s responder: digits only, and the value is kept while it
+/// is out of range so the player can finish typing.
+pub fn type_game_rule(state: &mut GameRulesState, input: Option<&str>, backspace: bool) {
+    let Some(index) = state.editing else {
+        return;
+    };
+    let GameRuleValue::Int(value) = &mut state.values[index] else {
+        return;
+    };
+    if backspace {
+        value.pop();
+        return;
+    }
+    if let Some(text) = input {
+        for ch in text.chars().filter(char::is_ascii_digit) {
+            if value.chars().count() < 10 {
+                value.push(ch);
+            }
+        }
+    }
+}
+
+/// `GameRule.deserialize` for the integer rules: a plain base-ten number that
+/// the rule's range accepts.
+fn rule_int_in_range(rule: &GameRuleDef, text: &str) -> Option<i32> {
+    let GameRuleKind::Int { min, max, .. } = rule.kind else {
+        return None;
+    };
+    text.trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|value| *value >= min && *value <= max)
 }
 
 pub fn game_rules_widgets(assets: &Assets, ui: Ui) -> Widgets {
@@ -2323,7 +2830,8 @@ fn draw_game_rules_list(
                 );
             }
             GameRuleRow::Rule(rule) => {
-                let label = assets.text(GAME_RULES[rule].key);
+                let def = &GAME_RULES[rule];
+                let label = assets.text(def.key);
                 let lines = assets.font.wrap(&label, 170);
                 let text_y = if lines.len() > 1 {
                     top + CONTENT_PAD
@@ -2334,41 +2842,61 @@ fn draw_game_rules_list(
                     assets.font.draw(
                         painter,
                         text,
-                        content_x + 5,
+                        content_x,
                         text_y + line as i32 * 10,
                         WHITE,
                         true,
                     );
                 }
-                let switch = rule_switch_rect(ui, top);
-                let hovered = switch.contains(mouse.0, mouse.1);
-                widget::button(
-                    painter,
-                    assets,
-                    switch,
-                    &assets.text(if state.values[rule] {
-                        "options.on"
-                    } else {
-                        "options.off"
-                    }),
-                    if hovered {
-                        ButtonState::Hovered
-                    } else {
-                        ButtonState::Normal
-                    },
-                );
+                let field = rule_switch_rect(ui, top);
+                match &state.values[rule] {
+                    GameRuleValue::Bool(on) => {
+                        let hovered = field.contains(mouse.0, mouse.1);
+                        widget::button(
+                            painter,
+                            assets,
+                            field,
+                            &assets.text(if *on { "options.on" } else { "options.off" }),
+                            if hovered {
+                                ButtonState::Hovered
+                            } else {
+                                ButtonState::Normal
+                            },
+                        );
+                    }
+                    GameRuleValue::Int(value) => {
+                        let color = if rule_int_in_range(def, value).is_some() {
+                            0xFFE0_E0E0
+                        } else {
+                            // `IntegerRuleEntry` paints unparsable values red.
+                            0xFFFF_0000
+                        };
+                        draw_text_field_colored(
+                            painter,
+                            assets,
+                            field,
+                            value,
+                            None,
+                            HINT,
+                            false,
+                            state.editing == Some(rule),
+                            value.chars().count(),
+                            color,
+                        );
+                    }
+                }
             }
         }
     }
     painter.pop_clip();
-    let max = max_game_rules_scroll(ui, assets, state);
+    let content = game_rules_content(assets, state);
     draw_scrollbar(
         painter,
         assets,
         list,
         row_x + RULES_ROW_WIDTH,
         state.scroll,
-        max + list.h,
+        content,
     );
 }
 
@@ -2430,16 +2958,35 @@ pub fn click_game_rules(
 ) -> Action {
     if let Some(Hit::Click(id)) = game_rules_widgets(assets, ui).hit(mouse) {
         *focus = Some(id);
+        state.editing = None;
         return match id {
             GAME_RULES_DONE_ID | GAME_RULES_CANCEL_ID => Action::Pop,
             _ => Action::None,
         };
     }
+    if game_rules_scrollbar_at(assets, ui, state, mouse) {
+        *focus = None;
+        state.editing = None;
+        state.drag = ScrollDrag {
+            active: true,
+            y: mouse.1 as f64,
+        };
+        return Action::None;
+    }
     if let Some(rule) = rule_at(assets, ui, state, mouse) {
-        state.values[rule] = !state.values[rule];
         *focus = None;
-    } else if *focus == Some(GAME_RULES_SEARCH_ID) {
-        *focus = None;
+        match &mut state.values[rule] {
+            GameRuleValue::Bool(on) => {
+                *on = !*on;
+                state.editing = None;
+            }
+            GameRuleValue::Int(_) => state.editing = Some(rule),
+        }
+    } else {
+        state.editing = None;
+        if *focus == Some(GAME_RULES_SEARCH_ID) {
+            *focus = None;
+        }
     }
     Action::None
 }
@@ -2459,20 +3006,34 @@ pub fn scroll_game_rules(
 // Experiments (`ExperimentsScreen`)
 // ---------------------------------------------------------------------------
 
-/// The default `HeaderAndFooterLayout(screen)`: a 33 px header and footer.
+/// `HeaderAndFooterLayout(screen)`: a 33 px header and footer.
 const EXPERIMENTS_HEADER: i32 = 33;
 const EXPERIMENTS_FOOTER: i32 = 33;
-const EXPERIMENTS_INFO_WIDTH: i32 = 310;
-const EXPERIMENTS_SCROLL_HEIGHT: i32 = 130;
-/// `SwitchGrid.builder(299)`: the grid's own width inside the 310 px column.
+/// `MultiLineTextWidget.setMaxWidth(310)` on the red warning.
+const EXPERIMENTS_COLUMN: i32 = 310;
+/// `ScrollableLayout`'s 4 px scrollbar spacing plus the 6 px bar, reserved on
+/// both sides (`ReserveStrategy.BOTH`), so the container is 20 px wider than
+/// its content.
+const EXPERIMENTS_SCROLLBAR_RESERVE: i32 = 10;
+const EXPERIMENTS_CONTAINER: i32 = EXPERIMENTS_COLUMN + 2 * EXPERIMENTS_SCROLLBAR_RESERVE;
+/// `SwitchGrid.builder(299)`: the grid inside the 310 px column.
 const EXPERIMENTS_GRID_WIDTH: i32 = 299;
 const EXPERIMENTS_SWITCH_WIDTH: i32 = 44;
 const EXPERIMENTS_SWITCH_ROW: i32 = 20;
-/// `withRowSpacing(4)`, applied between the label row, the info row and the
-/// next entry.
-const EXPERIMENT_ROW_GAP: i32 = 4;
-/// `withInfoUnderneath(2, ...).paddingBottom(15)` under the wrapped warning.
+/// `setMaxWidth(width - paddingLeft - buttonWidth)` on each info widget.
+const EXPERIMENTS_INFO_WIDTH: i32 = EXPERIMENTS_GRID_WIDTH - EXPERIMENTS_SWITCH_WIDTH;
+/// `withInfoUnderneath(2, true)` reserves two 9 px text rows per entry, and
+/// the info cell's `paddingTop(-rowSpacing)` pulls it up under the switch.
+const EXPERIMENT_INFO_ROWS: i32 = 2;
+const EXPERIMENT_ROW_SPACING: i32 = 4;
+/// The grid's own `GridLayout.rowSpacing(4)`: the first switch row starts one
+/// spacing into the grid, and every switch/info pair repeats every 42 px.
+const EXPERIMENT_FIRST_ROW: i32 = EXPERIMENT_ROW_SPACING;
+const EXPERIMENT_ROW_PITCH: i32 = EXPERIMENT_INFO_ROWS * 9 + 20 + EXPERIMENT_ROW_SPACING;
+/// The warning's `paddingBottom(15)` in `LinearLayout`.
 const EXPERIMENTS_INFO_PADDING: i32 = 15;
+/// `ScrollableLayout`'s 130 px scroll-area floor.
+const EXPERIMENTS_SCROLL_HEIGHT: i32 = 130;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExperimentDef {
@@ -2498,10 +3059,11 @@ pub const EXPERIMENTS: [ExperimentDef; 3] = [
     },
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExperimentsState {
     pub values: Vec<bool>,
     pub scroll: i32,
+    pub drag: ScrollDrag,
 }
 
 impl Default for ExperimentsState {
@@ -2509,71 +3071,91 @@ impl Default for ExperimentsState {
         Self {
             values: vec![false; EXPERIMENTS.len()],
             scroll: 0,
+            drag: ScrollDrag::default(),
         }
     }
 }
 
 fn experiments_info(assets: &Assets) -> Vec<String> {
-    assets
-        .font
-        .wrap(&assets.text("selectWorld.experiments.info"), EXPERIMENTS_INFO_WIDTH)
-}
-
-/// First switch row, under the red warning and its 15 px layout padding.
-pub fn experiments_grid_top(assets: &Assets) -> i32 {
-    EXPERIMENTS_HEADER + experiments_info(assets).len() as i32 * 9 + EXPERIMENTS_INFO_PADDING
-}
-
-/// `MultiLineTextWidget` capped at `maxInfoRows` (2) lines.
-fn experiment_info_height(assets: &Assets, index: usize) -> i32 {
-    let description = assets.text(EXPERIMENTS[index].description);
-    let lines = assets.font.wrap(&description, EXPERIMENTS_GRID_WIDTH).len().max(1) as i32;
-    (lines * 9).min(2 * 9)
-}
-
-/// The label/switch row, then the info cell: `rowSpacing` above and below the
-/// widget, so 20 + 4 + (info + 4 + 4).
-fn experiment_row_height(assets: &Assets, index: usize) -> i32 {
-    EXPERIMENTS_SWITCH_ROW + 2 * EXPERIMENT_ROW_GAP + experiment_info_height(assets, index)
-}
-
-fn experiment_row_top(assets: &Assets, state: &ExperimentsState, index: usize) -> i32 {
-    let mut y = experiments_grid_top(assets) - state.scroll;
-    for previous in 0..index {
-        y += experiment_row_height(assets, previous) + EXPERIMENT_ROW_GAP;
-    }
-    y
-}
-
-/// The switch grid's scroll area: `ScrollableLayout` gets the page's remaining
-/// height, but never less than its 130 px minimum.
-fn experiments_view(assets: &Assets, ui: Ui) -> Rect {
-    let top = experiments_grid_top(assets);
-    Rect::new(
-        ui.width / 2 - EXPERIMENTS_INFO_WIDTH / 2,
-        top,
-        EXPERIMENTS_INFO_WIDTH,
-        (ui.height - EXPERIMENTS_FOOTER - top).max(EXPERIMENTS_SCROLL_HEIGHT),
+    assets.font.wrap(
+        &assets.text("selectWorld.experiments.info"),
+        EXPERIMENTS_COLUMN,
     )
 }
 
-fn experiments_grid_height(assets: &Assets) -> i32 {
-    let rows: i32 = (0..EXPERIMENTS.len())
-        .map(|index| experiment_row_height(assets, index))
-        .sum();
-    rows + (EXPERIMENTS.len() as i32 - 1).max(0) * EXPERIMENT_ROW_GAP
+/// The warning block's width: `MultiLineLabel.getWidth`, the widest line.
+fn experiments_info_width(assets: &Assets) -> i32 {
+    experiments_info(assets)
+        .iter()
+        .map(|line| assets.font.width(line))
+        .max()
+        .unwrap_or(0)
 }
 
-fn max_experiments_scroll(assets: &Assets, ui: Ui) -> i32 {
-    (experiments_grid_height(assets) - experiments_view(assets, ui).h).max(0)
+/// `SwitchGrid.layout()`'s height: the spacer row, then one switch row and one
+/// two-line info row per experiment.
+fn experiments_grid_height() -> i32 {
+    EXPERIMENT_ROW_PITCH * EXPERIMENTS.len() as i32
+}
+
+fn experiments_scroll_height() -> i32 {
+    experiments_grid_height().min(EXPERIMENTS_SCROLL_HEIGHT)
+}
+
+fn experiments_contents_height(assets: &Assets) -> i32 {
+    experiments_info(assets).len() as i32 * 9
+        + EXPERIMENTS_INFO_PADDING
+        + experiments_scroll_height()
+}
+
+/// `HeaderAndFooterLayout.arrangeElements`: the contents are centred between
+/// the header and the footer, but the stack never starts more than 30 px below
+/// the header.
+fn experiments_contents_top(assets: &Assets, ui: Ui) -> i32 {
+    (EXPERIMENTS_HEADER + 30)
+        .min(ui.height - EXPERIMENTS_FOOTER - experiments_contents_height(assets))
+        .max(0)
+}
+
+/// The `ScrollableLayout` container: it reserves a scrollbar on both sides of
+/// the 310 px column and clips its children to itself.
+fn experiments_view(assets: &Assets, ui: Ui) -> Rect {
+    let top = experiments_contents_top(assets, ui)
+        + experiments_info(assets).len() as i32 * 9
+        + EXPERIMENTS_INFO_PADDING;
+    Rect::new(
+        ui.width / 2 - EXPERIMENTS_CONTAINER / 2,
+        top,
+        EXPERIMENTS_CONTAINER,
+        experiments_scroll_height(),
+    )
+}
+
+fn experiments_grid_left(assets: &Assets, ui: Ui) -> i32 {
+    experiments_view(assets, ui).x + EXPERIMENTS_SCROLLBAR_RESERVE
+}
+
+fn experiment_row_top(assets: &Assets, ui: Ui, state: &ExperimentsState, index: usize) -> i32 {
+    experiments_view(assets, ui).y
+        + EXPERIMENT_FIRST_ROW
+        + index as i32 * EXPERIMENT_ROW_PITCH
+        - state.scroll
+}
+
+fn max_experiments_scroll() -> i32 {
+    (experiments_grid_height() - experiments_scroll_height()).max(0)
 }
 
 /// The switch is right-aligned in the 299 px grid, not in the 310 px column.
-fn experiment_switch_rect(assets: &Assets, ui: Ui, state: &ExperimentsState, index: usize) -> Rect {
-    let grid_left = ui.width / 2 - EXPERIMENTS_INFO_WIDTH / 2;
+fn experiment_switch_rect(
+    assets: &Assets,
+    ui: Ui,
+    state: &ExperimentsState,
+    index: usize,
+) -> Rect {
     Rect::new(
-        grid_left + EXPERIMENTS_GRID_WIDTH - EXPERIMENTS_SWITCH_WIDTH,
-        experiment_row_top(assets, state, index),
+        experiments_grid_left(assets, ui) + EXPERIMENTS_GRID_WIDTH - EXPERIMENTS_SWITCH_WIDTH,
+        experiment_row_top(assets, ui, state, index),
         EXPERIMENTS_SWITCH_WIDTH,
         BUTTON_HEIGHT,
     )
@@ -2585,12 +3167,35 @@ fn experiment_at(
     state: &ExperimentsState,
     mouse: (i32, i32),
 ) -> Option<usize> {
-    let view = experiments_view(assets, ui);
-    if !view.contains(mouse.0, mouse.1) {
+    if !experiments_view(assets, ui).contains(mouse.0, mouse.1) {
         return None;
     }
     (0..EXPERIMENTS.len())
         .find(|index| experiment_switch_rect(assets, ui, state, *index).contains(mouse.0, mouse.1))
+}
+
+pub fn experiments_scrollbar_at(
+    assets: &Assets,
+    ui: Ui,
+    _state: &ExperimentsState,
+    mouse: (i32, i32),
+) -> bool {
+    scrollbar_at(
+        experiments_view(assets, ui),
+        experiments_view(assets, ui).x + EXPERIMENTS_CONTAINER - 6 - 8,
+        experiments_grid_height(),
+        mouse,
+    )
+}
+
+pub fn drag_experiments(assets: &Assets, ui: Ui, state: &mut ExperimentsState, mouse_y: f64) {
+    drag_scroll(
+        &mut state.scroll,
+        &mut state.drag,
+        experiments_view(assets, ui),
+        experiments_grid_height(),
+        mouse_y,
+    );
 }
 
 pub fn experiments_widgets(assets: &Assets, ui: Ui) -> Widgets {
@@ -2642,30 +3247,34 @@ pub fn render_experiments(
         true,
     );
     let info = experiments_info(assets);
-    let left = ui.width / 2 - EXPERIMENTS_INFO_WIDTH / 2;
-    // `ExperimentsScreen.INFO` is styled `ChatFormatting.RED`.
+    let top = experiments_contents_top(assets, ui);
+    // The warning block is centred on the screen while its lines stay
+    // left-aligned, and `ExperimentsScreen.INFO` is styled `ChatFormatting.RED`.
+    let info_left = ui.width / 2 - experiments_info_width(assets) / 2;
     for (line, text) in info.iter().enumerate() {
         assets.font.draw(
             &mut painter,
             text,
-            left,
-            EXPERIMENTS_HEADER + line as i32 * 9,
+            info_left,
+            top + line as i32 * 9,
             0xFFFF_5555,
             true,
         );
     }
     let view = experiments_view(assets, ui);
+    let grid_left = experiments_grid_left(assets, ui);
     painter.push_clip(view);
     for (index, experiment) in EXPERIMENTS.iter().enumerate() {
-        let top = experiment_row_top(assets, state, index);
-        if top + experiment_row_height(assets, index) < view.y || top > view.y + view.h {
+        let row_top = experiment_row_top(assets, ui, state, index);
+        if row_top + EXPERIMENT_ROW_PITCH < view.y || row_top > view.y + view.h {
             continue;
         }
+        // The label is a 9 px `StringWidget` centred in the 20 px switch row.
         assets.font.draw(
             &mut painter,
             &assets.text(experiment.name),
-            left,
-            top,
+            grid_left,
+            row_top + 5,
             WHITE,
             true,
         );
@@ -2685,35 +3294,43 @@ pub fn render_experiments(
                 ButtonState::Normal
             },
         );
-        // The info cell sits one `rowSpacing` below the label row, with the
-        // same spacing as padding inside it.
+        // The info cell's `paddingTop(-rowSpacing)` puts the text one spacing
+        // under the switch row, and its cell centres the block in the 255 px
+        // column left of the switches.
         let description = assets.text(experiment.description);
-        for (line, text) in assets
+        let lines: Vec<String> = assets
             .font
-            .wrap(&description, EXPERIMENTS_GRID_WIDTH)
+            .wrap(&description, EXPERIMENTS_INFO_WIDTH)
+            .into_iter()
+            .take(EXPERIMENT_INFO_ROWS as usize)
+            .collect();
+        let block = lines
             .iter()
-            .enumerate()
-        {
+            .map(|line| assets.font.width(line))
+            .max()
+            .unwrap_or(0);
+        let text_left = grid_left + (EXPERIMENTS_INFO_WIDTH - block) / 2;
+        for (line, text) in lines.iter().enumerate() {
             assets.font.draw(
                 &mut painter,
                 text,
-                left,
-                top + EXPERIMENTS_SWITCH_ROW + 2 * EXPERIMENT_ROW_GAP + line as i32 * 9,
-                0xFFA0_A0A0,
+                text_left,
+                row_top + EXPERIMENTS_SWITCH_ROW + line as i32 * 9,
+                0xFFAA_AAAA,
                 true,
             );
         }
     }
     painter.pop_clip();
-    let max = max_experiments_scroll(assets, ui);
     draw_scrollbar(
         &mut painter,
         assets,
         view,
-        // `ScrollableLayout` keeps its scrollbar inside its own 310 px box.
-        view.x + view.w - 14,
+        // The bar sits in the container's right-hand reserve, six pixels inside
+        // its edge; `draw_scrollbar` measures from eight pixels left of it.
+        view.x + EXPERIMENTS_CONTAINER - 6 - 8,
         state.scroll,
-        max + view.h,
+        experiments_grid_height(),
     );
     experiments_widgets(assets, ui).render(&mut painter, assets, mouse, focused);
 }
@@ -2732,6 +3349,14 @@ pub fn click_experiments(
             _ => Action::None,
         };
     }
+    if experiments_scrollbar_at(assets, ui, state, mouse) {
+        *focus = None;
+        state.drag = ScrollDrag {
+            active: true,
+            y: mouse.1 as f64,
+        };
+        return Action::None;
+    }
     if let Some(index) = experiment_at(assets, ui, state, mouse) {
         state.values[index] = !state.values[index];
         *focus = None;
@@ -2740,12 +3365,12 @@ pub fn click_experiments(
 }
 
 pub fn scroll_experiments(
-    assets: &Assets,
-    ui: Ui,
+    _assets: &Assets,
+    _ui: Ui,
     state: &mut ExperimentsState,
     direction: f32,
 ) -> bool {
-    let max = max_experiments_scroll(assets, ui);
+    let max = max_experiments_scroll();
     scroll_by(&mut state.scroll, direction, max);
     true
 }
@@ -2758,7 +3383,13 @@ const DATA_PACKS_HEADER: i32 = 49;
 const DATA_PACKS_LIST_WIDTH: i32 = 200;
 const DATA_PACKS_ROW: i32 = 36;
 const DATA_PACKS_HEADER_ROW: i32 = 13;
+/// `TransferableSelectionList.PackEntry.ICON_SIZE`.
 const DATA_PACKS_ICON: i32 = 32;
+/// `MAX_DESCRIPTION_WIDTH_PIXELS`: the description's wrap width, which the
+/// scrollbar narrows by six pixels while it is visible.
+const DATA_PACKS_DESCRIPTION_WIDTH: i32 = 157;
+/// `PackEntry` draws the extended description at `-8355712`.
+const DATA_PACKS_DESCRIPTION: u32 = 0xFF80_8080;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DataPackList {
@@ -2766,22 +3397,32 @@ pub enum DataPackList {
     Selected,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DataPacksState {
     pub available_scroll: i32,
     pub selected_scroll: i32,
     pub search: String,
+    pub available_drag: ScrollDrag,
+    pub selected_drag: ScrollDrag,
 }
 
-/// One row of the data pack screen. The source suffix is what
-/// `pack.nameAndSource` prints after the name: `(built-in)` or `(feature)`.
+/// `PackSelectionScreen.loadPackIcon`: a pack's own `pack.png`, or
+/// `DEFAULT_ICON` (`textures/misc/unknown_pack.png`) when it has none.
+#[derive(Clone, Copy)]
+enum DataPackIcon {
+    /// The jar's `pack.png`, which the built-in pack keeps at its root.
+    Vanilla,
+    Unknown,
+}
+
+/// One row of the data pack screen. `PackSelectionModel.Entry.getExtendedDescription`
+/// is `PackSource.decorate(description)`, which appends the source in brackets.
 #[derive(Clone, Copy)]
 struct DataPackDef {
     name: &'static str,
     description: &'static str,
-    /// Item key whose sprite fills the 32x32 icon cell; `None` uses the
-    /// vanilla `pack.png`, which is the built-in pack's own icon.
-    icon: Option<&'static str>,
+    icon: DataPackIcon,
+    /// `pack.source.*`: the suffix the description carries.
     source: &'static str,
 }
 
@@ -2789,34 +3430,35 @@ struct DataPackDef {
 const VANILLA_DATA_PACK: DataPackDef = DataPackDef {
     name: "dataPack.vanilla.name",
     description: "dataPack.vanilla.description",
-    icon: None,
+    icon: DataPackIcon::Vanilla,
     source: "pack.source.builtin",
 };
 
-/// The `PackSource.FEATURE` datapacks the 26.3 client ships. Their own
-/// `pack.png` is cobblestone, so the feature rows all show that sprite.
+/// The `PackSource.FEATURE` datapacks the 26.3 client ships. None of them has a
+/// `pack.png` of its own, so all three show the unknown-pack icon.
 const FEATURE_DATA_PACKS: [DataPackDef; 3] = [
     DataPackDef {
         name: "dataPack.minecart_improvements.name",
         description: "dataPack.minecart_improvements.description",
-        icon: Some("block.minecraft.cobblestone"),
+        icon: DataPackIcon::Unknown,
         source: "pack.source.feature",
     },
     DataPackDef {
         name: "dataPack.redstone_experiments.name",
         description: "dataPack.redstone_experiments.description",
-        icon: Some("block.minecraft.cobblestone"),
+        icon: DataPackIcon::Unknown,
         source: "pack.source.feature",
     },
     DataPackDef {
         name: "dataPack.trade_rebalance.name",
         description: "dataPack.trade_rebalance.description",
-        icon: Some("block.minecraft.cobblestone"),
+        icon: DataPackIcon::Unknown,
         source: "pack.source.feature",
     },
 ];
 
-/// The rows of one list after the search box filtered them.
+/// The rows of one list after the search box filtered them; vanilla matches the
+/// id, the title and the extended description.
 fn filtered_data_packs(
     assets: &Assets,
     state: &DataPacksState,
@@ -2829,7 +3471,11 @@ fn filtered_data_packs(
     };
     packs
         .iter()
-        .filter(|pack| query.is_empty() || assets.text(pack.name).to_lowercase().contains(&query))
+        .filter(|pack| {
+            query.is_empty()
+                || assets.text(pack.name).to_lowercase().contains(&query)
+                || assets.text(pack.description).to_lowercase().contains(&query)
+        })
         .collect()
 }
 
@@ -2854,17 +3500,61 @@ fn data_pack_rows(assets: &Assets, state: &DataPacksState, list: DataPackList) -
     filtered_data_packs(assets, state, list).len()
 }
 
-fn max_data_pack_scroll(assets: &Assets, ui: Ui, state: &DataPacksState, list: DataPackList) -> i32 {
-    let content = FIRST_ENTRY
+fn data_pack_content(assets: &Assets, state: &DataPacksState, list: DataPackList) -> i32 {
+    FIRST_ENTRY
         + DATA_PACKS_HEADER_ROW
-        + data_pack_rows(assets, state, list) as i32 * DATA_PACKS_ROW;
-    (content - data_pack_list_rect(ui, list).h).max(0)
+        + data_pack_rows(assets, state, list) as i32 * DATA_PACKS_ROW
+}
+
+fn max_data_pack_scroll(assets: &Assets, ui: Ui, state: &DataPacksState, list: DataPackList) -> i32 {
+    (data_pack_content(assets, state, list) - data_pack_list_rect(ui, list).h).max(0)
 }
 
 fn data_pack_scroll(state: &DataPacksState, list: DataPackList) -> i32 {
     match list {
         DataPackList::Available => state.available_scroll,
         DataPackList::Selected => state.selected_scroll,
+    }
+}
+
+fn data_pack_drag(state: &mut DataPacksState, list: DataPackList) -> &mut ScrollDrag {
+    match list {
+        DataPackList::Available => &mut state.available_drag,
+        DataPackList::Selected => &mut state.selected_drag,
+    }
+}
+
+pub fn data_pack_scrollbar_at(
+    assets: &Assets,
+    ui: Ui,
+    state: &DataPacksState,
+    list: DataPackList,
+    mouse: (i32, i32),
+) -> bool {
+    let rect = data_pack_list_rect(ui, list);
+    scrollbar_at(
+        rect,
+        rect.x + rect.w - 8,
+        data_pack_content(assets, state, list),
+        mouse,
+    )
+}
+
+pub fn drag_data_packs(assets: &Assets, ui: Ui, state: &mut DataPacksState, mouse_y: f64) {
+    for list in [DataPackList::Available, DataPackList::Selected] {
+        let content = data_pack_content(assets, state, list);
+        let rect = data_pack_list_rect(ui, list);
+        let scroll = match list {
+            DataPackList::Available => &mut state.available_scroll,
+            DataPackList::Selected => &mut state.selected_scroll,
+        };
+        let drag = match list {
+            DataPackList::Available => &mut state.available_drag,
+            DataPackList::Selected => &mut state.selected_drag,
+        };
+        if drag.active {
+            drag_scroll(scroll, drag, rect, content, mouse_y);
+        }
     }
 }
 
@@ -2918,80 +3608,69 @@ fn draw_data_pack_list(
         WHITE,
     );
     let scroll = data_pack_scroll(state, list);
+    // `PackEntry` narrows both text columns by six pixels while its list can
+    // scroll, so the wrapped description never runs under the scrollbar.
+    let scrolling = data_pack_content(assets, state, list) > rect.h;
+    let width_limit = DATA_PACKS_DESCRIPTION_WIDTH - if scrolling { 6 } else { 0 };
     for (index, pack) in filtered_data_packs(assets, state, list).iter().enumerate() {
         let top = data_pack_row_top(index, scroll);
         if top + DATA_PACKS_ROW < rect.y || top > rect.y + rect.h {
             continue;
         }
         // `PackEntry.extractContent`: the 32x32 icon sits at the content
-        // origin and the name starts 34 px in, 1 px down, with the wrapped
-        // description on the row below it.
+        // origin, the name starts 34 px in and 1 px down, and the extended
+        // description wraps 12 px down the row.
         let content_y = top + CONTENT_PAD;
         let icon = Rect::new(content_x, content_y, DATA_PACKS_ICON, DATA_PACKS_ICON);
         let texture = match pack.icon {
-            Some(item) => item_texture(assets, item),
-            None => assets.textures.texture("pack.png"),
+            DataPackIcon::Vanilla => assets.textures.texture("pack.png"),
+            DataPackIcon::Unknown => Some(assets.unknown_pack.clone()),
         };
         if let Some(texture) = texture {
             let src_w = texture.width.min(32) as f32;
             let src_h = texture.height.min(32) as f32;
-            painter.rect(
-                &texture,
-                icon,
-                [0.0, 0.0, src_w, src_h],
-                WHITE,
-                Filter::Nearest,
-            );
-        } else {
-            // A pack without an icon gets `misc/unknown_pack.png`.
-            painter.rect(
-                &assets.unknown_pack,
-                icon,
-                [
-                    0.0,
-                    0.0,
-                    assets.unknown_pack.width as f32,
-                    assets.unknown_pack.height as f32,
-                ],
-                WHITE,
-                Filter::Nearest,
-            );
-        }
-        let name = assets.text(pack.name);
-        let source = assets.text(pack.source);
-        let label = assets.text_args("pack.nameAndSource", &[&name, &source]);
-        assets.font.draw(
-            painter,
-            &label,
-            content_x + DATA_PACKS_ICON + CONTENT_PAD,
-            content_y + 1,
-            WHITE,
-            true,
-        );
-        let description = assets.text(pack.description);
-        for (line, text) in assets.font.wrap(&description, 157).iter().take(2).enumerate() {
-            assets.font.draw(
-                painter,
-                text,
-                content_x + DATA_PACKS_ICON + CONTENT_PAD,
-                content_y + 12 + line as i32 * 9,
-                0xFFAA_AAAA,
-                true,
-            );
+            painter.rect(&texture, icon, [0.0, 0.0, src_w, src_h], WHITE, Filter::Nearest);
         }
         if icon.contains(mouse.0, mouse.1) {
             painter.fill(&assets.white, icon, 0xA090_9090);
         }
+        let text_x = content_x + DATA_PACKS_ICON + CONTENT_PAD;
+        assets.font.draw(
+            painter,
+            &assets.text(pack.name),
+            text_x,
+            content_y + 1,
+            WHITE,
+            true,
+        );
+        let name = assets.text(pack.description);
+        let source = assets.text(pack.source);
+        let description = assets.text_args("pack.nameAndSource", &[&name, &source]);
+        for (line, text) in assets
+            .font
+            .wrap(&description, width_limit)
+            .iter()
+            .take(2)
+            .enumerate()
+        {
+            assets.font.draw(
+                painter,
+                text,
+                text_x,
+                content_y + 12 + line as i32 * 9,
+                DATA_PACKS_DESCRIPTION,
+                true,
+            );
+        }
     }
     painter.pop_clip();
-    let max = max_data_pack_scroll(assets, ui, state, list);
     draw_scrollbar(
         painter,
         assets,
         rect,
         rect.x + rect.w - 8,
         scroll,
-        max + rect.h,
+        data_pack_content(assets, state, list),
     );
 }
 
@@ -3055,6 +3734,7 @@ pub fn click_data_packs(
     assets: &Assets,
     ui: Ui,
     mouse: (i32, i32),
+    state: &mut DataPacksState,
     focus: &mut Option<u32>,
 ) -> Action {
     if let Some(Hit::Click(id)) = data_packs_widgets(assets, ui).hit(mouse) {
@@ -3065,6 +3745,16 @@ pub fn click_data_packs(
             DATA_PACKS_DONE_ID => Action::Pop,
             _ => Action::None,
         };
+    }
+    for list in [DataPackList::Available, DataPackList::Selected] {
+        if data_pack_scrollbar_at(assets, ui, state, list, mouse) {
+            *focus = None;
+            *data_pack_drag(state, list) = ScrollDrag {
+                active: true,
+                y: mouse.1 as f64,
+            };
+            return Action::None;
+        }
     }
     if *focus == Some(DATA_PACKS_SEARCH_ID) {
         *focus = None;
@@ -3276,6 +3966,26 @@ pub(crate) fn draw_text_field(
     focused: bool,
     cursor: usize,
 ) {
+    draw_text_field_colored(
+        painter, assets, rect, text, hint, hint_color, hint_italic, focused, cursor, TEXT,
+    );
+}
+
+/// The same box with an explicit text colour: `IntegerRuleEntry` paints an
+/// unparsable game-rule value red.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_text_field_colored(
+    painter: &mut Painter,
+    assets: &Assets,
+    rect: Rect,
+    text: &str,
+    hint: Option<&str>,
+    hint_color: u32,
+    hint_italic: bool,
+    focused: bool,
+    cursor: usize,
+    text_color: u32,
+) {
     let texture = if focused {
         &assets.text_field_highlighted
     } else {
@@ -3323,7 +4033,7 @@ pub(crate) fn draw_text_field(
             }
         }
     } else {
-        assets.font.draw(painter, &shown, inner_x, text_y, TEXT, true);
+        assets.font.draw(painter, &shown, inner_x, text_y, text_color, true);
     }
     if focused && caret_visible() {
         let prefix: String = chars[start..cursor].iter().collect();
@@ -3331,11 +4041,11 @@ pub(crate) fn draw_text_field(
         if cursor == chars.len() {
             // `TextCursorUtils.extractAppendCursor`: with nothing after the
             // caret vanilla draws an underscore, not the insert bar.
-            assets.font.draw(painter, "_", carets, text_y, TEXT, true);
+            assets.font.draw(painter, "_", carets, text_y, text_color, true);
         } else {
             // `TextCursorUtils.extractInsertCursor`: a 1 px bar spanning the
             // text row from one pixel above it to one below.
-            painter.fill(&assets.white, Rect::new(carets, text_y - 1, 1, 10), TEXT);
+            painter.fill(&assets.white, Rect::new(carets, text_y - 1, 1, 10), text_color);
         }
     }
     painter.pop_clip();
@@ -3897,7 +4607,7 @@ mod tests {
             .iter()
             .position(|rule| rule.key == "gamerule.doImmediateRespawn")
             .expect("rule");
-        assert!(!state.values[index]);
+        assert_eq!(state.values[index], GameRuleValue::Bool(false));
 
         let rows = visible_game_rule_rows(&assets, &state);
         let row = rows
@@ -3913,7 +4623,7 @@ mod tests {
             &mut state,
             &mut focus,
         );
-        assert!(state.values[index]);
+        assert_eq!(state.values[index], GameRuleValue::Bool(true));
 
         // The search keeps the category header of every matching rule and
         // drops the rest. It matches the translated label, not the rule id.
@@ -3939,8 +4649,11 @@ mod tests {
         let ui = ui();
         let mut state = ExperimentsState::default();
         let switch = experiment_switch_rect(&assets, ui, &state, 0);
-        assert!(switch.y >= experiments_grid_top(&assets));
-        assert!(switch.x + switch.w <= ui.width / 2 + EXPERIMENTS_INFO_WIDTH / 2);
+        assert!(switch.y >= experiments_view(&assets, ui).y);
+        assert!(
+            switch.x + switch.w
+                <= experiments_grid_left(&assets, ui) + EXPERIMENTS_GRID_WIDTH
+        );
         let mut focus = None;
         click_experiments(
             &assets,
@@ -4055,8 +4768,14 @@ mod tests {
         let max = max_biome_scroll(ui(), &assets, &state);
         let mut state = state;
         state.biome_scroll = max;
-        let bar = biome_scrollbar_rect(&assets, ui(), &state).expect("scrollbar");
-        assert_eq!(bar.x, customize_row_x(ui()) + CUSTOMIZE_ROW_WIDTH + 8);
+        let list = customize_list_rect(ui(), CustomizeKind::SingleBiome);
+        let bar_x = customize_row_x(ui()) + CUSTOMIZE_ROW_WIDTH + 8;
+        assert!(biome_scrollbar_at(
+            &assets,
+            ui(),
+            &state,
+            (bar_x + 2, list.y + 4)
+        ));
     }
 
     #[test]
@@ -4076,5 +4795,122 @@ mod tests {
             scroll_customize(&assets, ui, CustomizeKind::SingleBiome, &mut state, 1.0);
         }
         assert_eq!(state.biome_scroll, 0);
+    }
+
+    /// Every list scrollbar is `AbstractScrollArea`'s: a press on the 6 px track
+    /// starts a thumb drag, and a drag past the list jumps to its end.
+    #[test]
+    fn scrollbar_presses_start_a_drag_on_every_list() {
+        let assets = assets();
+        // The lists only overflow at the 854x480 window's 427x240 GUI.
+        let ui = Ui {
+            scale: 2,
+            width: 427,
+            height: 240,
+        };
+        let row_x = customize_row_x(ui);
+        let bar_x = row_x + CUSTOMIZE_ROW_WIDTH + 9;
+
+        let mut presets = PresetsState::default();
+        let mut focus = None;
+        let mut customize = CustomizeState::default();
+        let list = presets_list_rect(ui);
+        assert!(presets_scrollbar_at(ui, (bar_x, list.y + 4)));
+        click_presets(
+            &assets,
+            ui,
+            (bar_x, list.y + 4),
+            &mut presets,
+            &mut customize,
+            &mut focus,
+        );
+        assert!(presets.drag.active, "preset scrollbar captures the drag");
+        assert_eq!(presets.selected, None, "the track is not a row");
+        drag_presets(ui, &mut presets, (list.y + list.h + 40) as f64);
+        assert_eq!(presets.scroll, max_presets_scroll(ui));
+
+        let mut rules = GameRulesState::default();
+        let rules_list = game_rules_list_rect(ui);
+        assert!(game_rules_scrollbar_at(
+            &assets,
+            ui,
+            &rules,
+            (rule_row_x(ui) + RULES_ROW_WIDTH + 9, rules_list.y + 4)
+        ));
+        rules.drag = ScrollDrag {
+            active: true,
+            y: rules_list.y as f64,
+        };
+        drag_game_rules(&assets, ui, &mut rules, (rules_list.y + rules_list.h + 40) as f64);
+        assert_eq!(rules.scroll, max_game_rules_scroll(ui, &assets, &rules));
+
+        // Releasing the button ends every capture.
+        release_scroll_drags(
+            &mut customize,
+            &mut presets,
+            &mut rules,
+            &mut ExperimentsState::default(),
+            &mut DataPacksState::default(),
+        );
+        assert!(!presets.drag.active);
+        assert!(!rules.drag.active);
+    }
+
+    /// The rule table is 26.3's whole `GameRules` registry, sorted the way
+    /// `RuleList` shows it: by category, then by rule id.
+    #[test]
+    fn game_rules_table_matches_the_263_registry() {
+        assert_eq!(GAME_RULES.len(), 59);
+        assert_eq!(
+            GAME_RULES
+                .iter()
+                .filter(|rule| matches!(rule.kind, GameRuleKind::Int { .. }))
+                .count(),
+            12
+        );
+        for window in GAME_RULES.windows(2) {
+            let (a, b) = (&window[0], &window[1]);
+            assert!(
+                (a.category, a.id) < (b.category, b.id),
+                "{} is out of order",
+                b.id
+            );
+        }
+        // Both the renamed and the original keys appear, and every one of them
+        // is present in the shipped English locale.
+        let assets = assets();
+        assert!(GAME_RULES.iter().any(|rule| rule.key == "gamerule.doDaylightCycle"));
+        assert!(GAME_RULES
+            .iter()
+            .any(|rule| rule.key == "gamerule.minecraft.fire_spread_radius_around_player"));
+        for rule in GAME_RULES {
+            assert!(
+                !assets.text(rule.key).starts_with("gamerule."),
+                "{} has no translation",
+                rule.key
+            );
+        }
+    }
+
+    /// Integer rules edit through their 44x20 box, which keeps out-of-range
+    /// text so the row paints it red until it parses.
+    #[test]
+    fn integer_game_rules_parse_their_edit_box() {
+        let index = GAME_RULES
+            .iter()
+            .position(|rule| rule.id == "players_sleeping_percentage")
+            .expect("rule");
+        let mut state = GameRulesState::default();
+        assert_eq!(state.values[index], GameRuleValue::Int("100".to_owned()));
+        state.editing = Some(index);
+        type_game_rule(&mut state, None, true);
+        type_game_rule(&mut state, None, true);
+        type_game_rule(&mut state, None, true);
+        assert_eq!(state.values[index], GameRuleValue::Int(String::new()));
+        assert!(rule_int_in_range(&GAME_RULES[index], "").is_none());
+        type_game_rule(&mut state, Some("9"), false);
+        type_game_rule(&mut state, Some("0x"), false);
+        assert_eq!(state.values[index], GameRuleValue::Int("90".to_owned()));
+        assert_eq!(rule_int_in_range(&GAME_RULES[index], "90"), Some(90));
     }
 }

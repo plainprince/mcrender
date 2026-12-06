@@ -818,6 +818,7 @@ impl App {
                 self.assets.as_ref().expect(ASSETS_LOADED),
                 ui,
                 mouse,
+                &mut self.data_packs,
                 &mut self.menu_focus,
             ),
             ScreenId::Presets => worlds::click_presets(
@@ -1788,6 +1789,7 @@ impl App {
                 self.assets.as_ref().expect(ASSETS_LOADED),
                 ui,
                 mouse,
+                &mut self.data_packs,
                 &mut self.menu_focus,
             ),
             Some(ScreenId::Presets) => worlds::click_presets(
@@ -1855,17 +1857,28 @@ impl App {
             );
             return;
         }
-        if screen == ScreenId::Customize
-            && self.customize_kind == worlds::CustomizeKind::SingleBiome
-            && self.customize.biome_scrolling
-        {
-            worlds::drag_biome(
-                self.assets.as_ref().expect(ASSETS_LOADED),
+        // Every list scrollbar is draggable; each of these no-ops unless its
+        // thumb is the one that was pressed.
+        let assets = self.assets.as_ref().expect(ASSETS_LOADED);
+        match screen {
+            ScreenId::Customize => worlds::drag_customize(
+                assets,
                 ui,
+                self.customize_kind,
                 &mut self.customize,
                 mouse.1 as f64,
-            );
-            return;
+            ),
+            ScreenId::Presets => worlds::drag_presets(ui, &mut self.presets, mouse.1 as f64),
+            ScreenId::GameRules => {
+                worlds::drag_game_rules(assets, ui, &mut self.game_rules, mouse.1 as f64)
+            }
+            ScreenId::Experiments => {
+                worlds::drag_experiments(assets, ui, &mut self.experiments, mouse.1 as f64)
+            }
+            ScreenId::DataPacks => {
+                worlds::drag_data_packs(assets, ui, &mut self.data_packs, mouse.1 as f64)
+            }
+            _ => {}
         }
         let Some(id) = self.drag_slider else {
             return;
@@ -2333,6 +2346,28 @@ impl App {
             }
         }
         true
+    }
+
+    /// `IntegerRuleEntry`'s `EditBox`: digits and backspace, and Escape, Enter
+    /// or Tab hand the keyboard back to the screen.
+    fn type_game_rule(&mut self, event: &winit::event::KeyEvent) -> bool {
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape | NamedKey::Enter | NamedKey::Tab) => {
+                self.game_rules.editing = None;
+                true
+            }
+            Key::Named(NamedKey::Backspace) => {
+                worlds::type_game_rule(&mut self.game_rules, None, true);
+                true
+            }
+            _ => {
+                let Some(text) = event.text.as_ref() else {
+                    return false;
+                };
+                worlds::type_game_rule(&mut self.game_rules, Some(text), false);
+                true
+            }
+        }
     }
 
     /// True while a username field on the current screen owns the keyboard.
@@ -2954,7 +2989,13 @@ impl ApplicationHandler for App {
                 } else if !self.mouse_down && was_down {
                     self.drag_slider = None;
                     self.language.scrolling = false;
-                    self.customize.biome_scrolling = false;
+                    worlds::release_scroll_drags(
+                        &mut self.customize,
+                        &mut self.presets,
+                        &mut self.game_rules,
+                        &mut self.experiments,
+                        &mut self.data_packs,
+                    );
                     match self.screens.last().copied() {
                         Some(ScreenId::Options)
                         | Some(ScreenId::Accessibility)
@@ -2978,6 +3019,13 @@ impl ApplicationHandler for App {
                 }
                 if event.state == ElementState::Pressed {
                     if self.typing_create_world() && self.type_create_world(&event) {
+                        self.update_cursor();
+                        return;
+                    }
+                    if self.screens.last() == Some(&ScreenId::GameRules)
+                        && self.game_rules.editing.is_some()
+                        && self.type_game_rule(&event)
+                    {
                         self.update_cursor();
                         return;
                     }

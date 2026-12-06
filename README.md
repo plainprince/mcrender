@@ -903,15 +903,25 @@ scale, 0 = vanilla auto), `--time SECONDS`, `--splash INDEX`, `--cursor X,Y`,
   (`2*minecraft:dirt`). Both customisation lists use
   `AbstractSelectionList`'s 220 px centred rows inside the full-width list, and
   every list scrollbar is the `widget/scroller` pair placed eight pixels right
-  of the rows and draggable like the Language list's. The selected preset's
+  of the rows and draggable like the Language list's, which on these pages
+  means every list: presets, both customisation lists, Game Rules, Experiments
+  and both data pack lists. The selected preset's
   border is white while the list has the focus and grey after a press on the
   export box, and the preset rows take no hover wash. Game Rules uses the same
-  220 px rows, with the category headings centred and the ON/OFF cycles
-  right-aligned 45 px inside them. Experiments lists the three feature
-  datapacks the 26.3 client ships under a red warning, with vanilla's
+  220 px rows, with the category headings centred, the ON/OFF cycles
+  right-aligned 45 px inside them, and 26.3's whole `GameRules` registry: all
+  59 rules (47 booleans, 12 integers) in `GameRuleCategory.SORT_ORDER` order
+  and by registry id inside a category. Integer rules edit in a 44x20 box and
+  paint their text red while it does not parse. Experiments lists the three
+  feature datapacks the 26.3 client ships under a red warning, with vanilla's
   `SwitchGrid` row spacing, and the data pack page shows the built-in Default
-  pack plus those three as available, each with its icon and `(built-in)` /
-  `(feature)` source suffix. `HeaderAndFooterLayout`
+  pack plus those three as available. Each row carries a 32 px icon (the jar's
+  `pack.png` for Default, `textures/misc/unknown_pack` for the three feature
+  packs, which ship none), the pack's own title, and `PackSource.decorate`'s
+  `(built-in)` / `(feature)` suffix on the description rather than the name.
+  Block icons in the layer, preset and data pack rows are `ItemRenderer`'s
+  isometric cubes: the block's top sprite on the upper rhombus and its side
+  sprite on the two faces below, with the flat lighting block items use. `HeaderAndFooterLayout`
   pages centre their 20 px footer row at `height - 26`. The world name defaults
   to 26.3's "New World", and the World Type cycle reads
   `generator.minecraft.normal` ("Default").
