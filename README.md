@@ -247,7 +247,9 @@ disabledBackends:     # comma-separated backends that failed to start
   icon buttons, and Create New World's game mode, locked difficulty and
   commands rows) draws the game's own `tooltip/background` and
   `tooltip/frame` nine-slices: `TooltipRenderUtil`'s 3 px padding inside the
-  9 px border, 10 px per line and a 12 px cursor offset. Placement follows
+  9 px border, 10 px per line and a 12 px cursor offset. The content height
+  starts at -2 like `GuiGraphicsExtractor.tooltip`, so the box is two pixels
+  shorter than the sum of its lines. Placement follows
   `MenuTooltipPositioner`, so the box hangs just below the hovered widget and
   flips above it near the bottom of the screen. Text is word-wrapped at
   `Tooltip.splitTooltip`'s 170 px, and the finished box is then shifted until

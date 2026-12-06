@@ -36,6 +36,10 @@ const FRAME_BORDER: i32 = 10;
 const SPRITE_SIZE: u32 = 100;
 /// `ClientTextTooltip.getHeight`.
 pub const LINE_HEIGHT: i32 = 10;
+/// `GuiGraphicsExtractor.tooltip` starts its height at -2 so the last line's
+/// descender room does not count towards the box; the text still advances by a
+/// full [`LINE_HEIGHT`] per line.
+const CONTENT_HEIGHT_BIAS: i32 = 2;
 /// `Tooltip.splitTooltip` wraps tooltips at 170 px.
 pub const MAX_TEXT_WIDTH: i32 = 170;
 
@@ -104,17 +108,17 @@ fn menu_position(
         x = (mouse.0 - MOUSE_OFFSET - width).max(MARGIN);
     }
 
+    // Vanilla adds 3 before calling `getOffset`, so both the slide and the
+    // flip measure from `mouse.y + 3`, not from the pointer itself.
     let mut y = mouse.1 + 3;
     let tooltip_height = height + 6;
     // `bottom() + 3 + getOffset(0, 0, height())`, where room below is measured
     // one widget height past its bottom edge.
     let anchor = widget.y + widget.h + 3 + get_offset(0, 0, widget.h);
     if anchor + tooltip_height <= screen_h - 5 {
-        y += get_offset(mouse.1, widget.y, widget.h);
+        y += get_offset(y, widget.y, widget.h);
     } else {
-        y = mouse.1 + 3
-            - tooltip_height
-            - get_offset(mouse.1, widget.y + widget.h, widget.h);
+        y -= tooltip_height + get_offset(y, widget.y + widget.h, widget.h);
     }
     (x, y)
 }
@@ -134,7 +138,10 @@ pub fn layout(
     let max_width = MAX_TEXT_WIDTH.min(screen.0 - inset).max(1);
     let lines = split(font, text, max_width);
     let text_width = lines.iter().map(|line| font.width(line)).max().unwrap_or(0);
-    let text_height = lines.len() as i32 * LINE_HEIGHT;
+    // `tempHeight` is -2 plus 10 per line: the box ends one line-height above
+    // the text's nominal bottom, which is what makes it two pixels shorter than
+    // the sum of the lines.
+    let text_height = lines.len() as i32 * LINE_HEIGHT - CONTENT_HEIGHT_BIAS;
 
     let (x, y) = menu_position(
         screen,
@@ -286,9 +293,12 @@ mod tests {
         // x = mouse + 12, background = x - 12.
         assert_eq!(box_rect.x, mouse.0);
         // The menu positioner puts the box at `mouse.y + 3 + offset`, and the
-        // offset is 11 for a pointer halfway down a 20 px widget.
-        assert_eq!(box_rect.y, mouse.1 + 3 + 11 - MOUSE_OFFSET);
-        assert_eq!(box_rect.h, LINE_HEIGHT + 2 * MOUSE_OFFSET);
+        // offset is 9 for a pointer halfway down a 20 px widget (vanilla feeds
+        // the already-offset `mouse.y + 3` to `getOffset`).
+        assert_eq!(box_rect.y, mouse.1 + 3 + 9 - MOUSE_OFFSET);
+        // `GuiGraphicsExtractor.tooltip` starts the content height at -2, so a
+        // single line is 8 px tall, not 10.
+        assert_eq!(box_rect.h, LINE_HEIGHT - 2 + 2 * MOUSE_OFFSET);
         assert_eq!(
             placed.content_x(),
             box_rect.x + MOUSE_OFFSET,
